@@ -24,10 +24,21 @@
     powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\Gestion-AccesBoites.ps1 -Demo
 #>
 [CmdletBinding()]
-param([switch]$Demo, [string]$LauncherPath)
+param(
+    [switch]$Demo,
+    [string]$LauncherPath,
+    # Usage interne : processus Microsoft Graph lancé par l'appli (liste des applications d'entreprise).
+    [switch]$GraphWorker,
+    [string]$GraphAction = 'List',
+    [string]$GraphTenant,
+    [string]$GraphResult,
+    [int]$GraphParent,
+    [long]$OwnerWindow
+)
 
 Set-StrictMode -Off
 $ErrorActionPreference = 'Stop'
+$ScriptPath = $PSCommandPath
 
 # WPF exige un thread STA : on se relance si besoin.
 if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
@@ -62,7 +73,12 @@ public static class AclShell {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+
+    // La fenêtre de connexion Microsoft appartient à un autre processus (courtier WAM) : sans cette
+    // autorisation, Windows l'ouvre derrière l'appli. Sans effet si l'appelant n'est pas au premier plan.
+    public static void LetOthersTakeForeground() { AllowSetForegroundWindow(-1); } // ASFW_ANY
 
     public static bool HasVisibleConsole() {
         IntPtr console = GetConsoleWindow();
@@ -121,6 +137,328 @@ public static class AclShell {
     $script:ShellReady = $true
 }
 catch { }
+
+#region ---------- Microsoft Graph (processus séparé) ----------
+# Lecture seule dans Entra ID : liste des applications d'entreprise et permissions accordées à une application.
+# Graph tourne dans un autre processus PowerShell : ses bibliothèques d'authentification entrent en conflit
+# avec celles du module Exchange quand les deux modules sont chargés dans le même processus.
+# Le processus reste ouvert pendant la session (une seule connexion) et traite des requêtes déposées
+# dans un dossier temporaire : req-<n>.json en entrée, res-<n>.json en sortie.
+$GraphScript = @'
+$GraphBase = 'https://graph.microsoft.com/v1.0'
+# Applications des locataires Microsoft (services first-party) : exclues de la liste.
+$MicrosoftOwnerTenants = @('f8cdef31-a31e-4b4a-93e4-5f571e91255a', '72f988bf-86f1-41af-91ab-2d7cd011db47')
+$GraphSelect = 'id,appId,displayName,appOwnerOrganizationId,servicePrincipalType,accountEnabled'
+# API qui donnent accès au contenu des boîtes : Microsoft Graph et Office 365 Exchange Online (EWS).
+$MailboxResourceAppIds = @('00000003-0000-0000-c000-000000000000', '00000002-0000-0ff1-ce00-000000000000')
+
+function Get-GraphValue($Item, [string]$Name) {
+    if ($null -eq $Item) { return $null }
+    if ($Item -is [System.Collections.IDictionary]) { return $Item[$Name] }
+    $Item.$Name
+}
+
+function ConvertTo-EntraApp($Item, [string]$TenantId) {
+    $owner = [string](Get-GraphValue $Item 'appOwnerOrganizationId')
+    [pscustomobject]@{
+        ObjectId    = [string](Get-GraphValue $Item 'id')
+        AppId       = [string](Get-GraphValue $Item 'appId')
+        DisplayName = [string](Get-GraphValue $Item 'displayName')
+        Origin      = if ($owner -and $owner -eq $TenantId) { 'Tenant' } elseif ($owner) { 'External' } else { 'Unknown' }
+        Enabled     = (Get-GraphValue $Item 'accountEnabled') -ne $false
+    }
+}
+
+function Select-EntraApps($Items, [string]$TenantId) {
+    @($Items | Where-Object {
+            [string](Get-GraphValue $_ 'servicePrincipalType') -eq 'Application' -and
+            $MicrosoftOwnerTenants -notcontains [string](Get-GraphValue $_ 'appOwnerOrganizationId')
+        } | ForEach-Object { ConvertTo-EntraApp $_ $TenantId } | Sort-Object DisplayName, AppId)
+}
+
+# Permission « Application » qui ouvre toutes les boîtes du tenant (hors IMAP, POP et SMTP, qui exigent
+# en plus une permission sur chaque boîte).
+function Test-MailboxPermission([string]$ResourceAppId, [string]$Value) {
+    ($MailboxResourceAppIds -contains $ResourceAppId) -and
+    ($Value -match '^(Mail|MailboxSettings|Calendars|Contacts|MailboxFolder|MailboxItem)\.' -or $Value -eq 'full_access_as_app')
+}
+
+function Get-GraphErrorInfo([string]$Message) {
+    if ($Message -match 'cancel|annul') {
+        return @{ Kind = 'Cancelled'; Error = 'Connexion à Microsoft Graph annulée.' }
+    }
+    if ($Message -match 'AADSTS65001|AADSTS90094|AADSTS90095|consent|approval|approbation') {
+        return @{ Kind = 'Consent'; Error = "Le compte n'a pas le consentement pour Application.Read.All sur l'application « Microsoft Graph Command Line Tools ». Un administrateur général ou d'applications peut l'accorder à la connexion. Détail : $Message" }
+    }
+    @{ Kind = 'Error'; Error = $Message }
+}
+
+function Get-GraphPages([string]$Uri) {
+    $items = New-Object System.Collections.ArrayList
+    while ($Uri) {
+        $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -ErrorAction Stop
+        foreach ($item in @(Get-GraphValue $page 'value')) { if ($null -ne $item) { [void]$items.Add($item) } }
+        $Uri = [string](Get-GraphValue $page '@odata.nextLink')
+    }
+    $items
+}
+
+# Objet Graph, ou $null s'il n'existe pas (404).
+function Get-GraphObject([string]$Uri) {
+    try { Invoke-MgGraphRequest -Method GET -Uri $Uri -ErrorAction Stop }
+    catch {
+        if ($_.Exception.Message -match 'NotFound|\b404\b|Request_ResourceNotFound|does not exist') { return $null }
+        throw
+    }
+}
+
+function Connect-EntraGraph([string]$Tenant) {
+    if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
+        return @{ Ok = $false; Kind = 'ModuleMissing'; Error = "Le module Microsoft.Graph.Authentication n'est pas installé sur ce poste." }
+    }
+    Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+    $connect = @{ Scopes = 'Application.Read.All'; ContextScope = 'Process'; NoWelcome = $true; ErrorAction = 'Stop' }
+    if ($Tenant) { $connect.TenantId = $Tenant }
+    Connect-MgGraph @connect
+    $context = Get-MgContext
+    $tenantId = [string]$context.TenantId
+    if ($Tenant -match '^[0-9a-fA-F-]{36}$' -and $Tenant -ne '00000000-0000-0000-0000-000000000000' -and $tenantId -and $tenantId -ne $Tenant) {
+        try { $null = Disconnect-MgGraph -ErrorAction SilentlyContinue } catch { }
+        return @{ Ok = $false; Kind = 'Error'; Error = "Le compte $($context.Account) est connecté à un autre tenant ($tenantId) que celui d'Exchange Online ($Tenant)." }
+    }
+    @{ Ok = $true; TenantId = $tenantId; Account = [string]$context.Account }
+}
+
+function Get-EntraAppList([string]$TenantId) {
+    $items = @(Get-GraphPages "$GraphBase/servicePrincipals?`$select=$GraphSelect&`$top=999")
+    @{ Ok = $true; Total = $items.Count; Apps = @(Select-EntraApps $items $TenantId) }
+}
+
+# Permissions « Application » accordées (consentement administrateur) à une application d'entreprise.
+function Get-EntraPermissions([string]$ObjectId, [hashtable]$ResourceCache) {
+    $sp = Get-GraphObject "$GraphBase/servicePrincipals/$($ObjectId)?`$select=id,appId,displayName"
+    if (-not $sp) {
+        # Erreur fréquente : l'ID d'objet de l'inscription d'application au lieu de celui de l'application d'entreprise.
+        $application = Get-GraphObject "$GraphBase/applications/$($ObjectId)?`$select=id,appId,displayName"
+        return @{
+            Ok = $true; Found = $false; IsApplicationObject = [bool]$application
+            AppId = [string](Get-GraphValue $application 'appId'); DisplayName = [string](Get-GraphValue $application 'displayName')
+        }
+    }
+    $permissions = New-Object System.Collections.ArrayList
+    foreach ($assignment in @(Get-GraphPages "$GraphBase/servicePrincipals/$($ObjectId)/appRoleAssignments?`$top=999")) {
+        $roleId = [string](Get-GraphValue $assignment 'appRoleId')
+        if (-not $roleId -or $roleId -eq '00000000-0000-0000-0000-000000000000') { continue }
+        $resourceId = [string](Get-GraphValue $assignment 'resourceId')
+        if (-not $ResourceCache.ContainsKey($resourceId)) {
+            $ResourceCache[$resourceId] = Get-GraphObject "$GraphBase/servicePrincipals/$($resourceId)?`$select=id,appId,displayName,appRoles"
+        }
+        $resource = $ResourceCache[$resourceId]
+        $role = @(Get-GraphValue $resource 'appRoles') | Where-Object { $_ -and [string](Get-GraphValue $_ 'id') -eq $roleId } | Select-Object -First 1
+        $value = if ($role) { [string](Get-GraphValue $role 'value') } else { $roleId }
+        $resourceAppId = [string](Get-GraphValue $resource 'appId')
+        $resourceName = [string](Get-GraphValue $assignment 'resourceDisplayName')
+        if (-not $resourceName) { $resourceName = [string](Get-GraphValue $resource 'displayName') }
+        [void]$permissions.Add([pscustomobject]@{
+                Resource = $resourceName; ResourceAppId = $resourceAppId; Value = $value
+                Mailbox = [bool](Test-MailboxPermission $resourceAppId $value)
+            })
+    }
+    @{
+        Ok = $true; Found = $true; AppId = [string](Get-GraphValue $sp 'appId'); DisplayName = [string](Get-GraphValue $sp 'displayName')
+        Permissions = @($permissions | Sort-Object @{ Expression = { -not $_.Mailbox } }, Resource, Value)
+    }
+}
+
+function Install-GraphModule {
+    $nuget = Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue |
+        Where-Object { $_.Version -ge [version]'2.8.5.201' }
+    if (-not $nuget) { $null = Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force -ErrorAction Stop }
+    Install-Module -Name Microsoft.Graph.Authentication -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+    @{ Ok = $true }
+}
+
+function Write-GraphFile([string]$Path, $Data) {
+    $json = ConvertTo-Json -InputObject $Data -Depth 6 -Compress
+    $part = "$Path.part"
+    [System.IO.File]::WriteAllText($part, $json, (New-Object System.Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $part -Destination $Path -Force
+}
+
+# Nom choisi pour ne pas croiser les alias du module (Invoke-GraphRequest, Connect-Graph… : un alias passe avant une fonction).
+function Invoke-EntraRequest($Request, $Session, [hashtable]$ResourceCache) {
+    try {
+        switch ([string]$Request.Action) {
+            'List' { return Get-EntraAppList $Session.TenantId }
+            'Permissions' { return Get-EntraPermissions ([string]$Request.ObjectId) $ResourceCache }
+            default { return @{ Ok = $false; Kind = 'Error'; Error = "Requête inconnue : $($Request.Action)" } }
+        }
+    }
+    catch {
+        $info = Get-GraphErrorInfo $_.Exception.Message
+        return @{ Ok = $false; Kind = $info.Kind; Error = $info.Error }
+    }
+}
+
+# Connexion, puis traitement des requêtes jusqu'à « Quit », la fermeture de l'appli ou 60 minutes d'inactivité.
+function Start-GraphSession([string]$Tenant, [string]$Folder, [int]$ParentId) {
+    try { $session = Connect-EntraGraph $Tenant }
+    catch {
+        $info = Get-GraphErrorInfo $_.Exception.Message
+        $session = @{ Ok = $false; Kind = $info.Kind; Error = $info.Error }
+    }
+    Write-GraphFile (Join-Path $Folder 'session.json') $session
+    if (-not $session.Ok) { return }
+    $cache = @{}
+    $lastActivity = Get-Date
+    $lastCheck = Get-Date
+    try {
+        while ($true) {
+            if (((Get-Date) - $lastCheck).TotalSeconds -ge 2) {
+                $lastCheck = Get-Date
+                if (-not (Test-Path -LiteralPath $Folder)) { break }
+                if ($ParentId -and -not (Get-Process -Id $ParentId -ErrorAction SilentlyContinue)) { break }
+            }
+            $files = @(Get-ChildItem -LiteralPath $Folder -Filter 'req-*.json' -ErrorAction SilentlyContinue | Sort-Object { [int]$_.BaseName.Substring(4) })
+            foreach ($file in $files) {
+                $id = $file.BaseName.Substring(4)
+                $request = $null
+                try { $request = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { }
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                if ($request.Action -eq 'Quit') { return }
+                try { $result = Invoke-EntraRequest $request $session $cache }
+                catch { $result = @{ Ok = $false; Kind = 'Error'; Error = "Erreur interne du processus Microsoft Graph : $($_.Exception.Message)" } }
+                Write-GraphFile (Join-Path $Folder "res-$id.json") $result
+                $lastActivity = Get-Date
+            }
+            if (((Get-Date) - $lastActivity).TotalMinutes -ge 60) { break }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    finally {
+        try { $null = Disconnect-MgGraph -ErrorAction SilentlyContinue } catch { }
+    }
+}
+
+function Invoke-GraphWorker([string]$Action, [string]$Tenant, [string]$Target, [long]$Owner, [int]$ParentId, [bool]$IsDemo) {
+    # La fenêtre de connexion Microsoft (WAM) se centre sur la console masquée : on la place sous l'appli.
+    if ($Owner -and ('AclShell' -as [type])) { try { [AclShell]::MoveHiddenConsoleUnder([IntPtr]$Owner) } catch { } }
+    if ('AclShell' -as [type]) { try { [AclShell]::LetOthersTakeForeground() } catch { } }
+    if ($Action -eq 'Install') {
+        try { $result = if ($IsDemo) { Start-Sleep -Milliseconds 1500; @{ Ok = $true } } else { Install-GraphModule } }
+        catch { $result = @{ Ok = $false; Kind = 'Error'; Error = $_.Exception.Message } }
+        Write-GraphFile $Target $result
+    }
+    else { Start-GraphSession $Tenant $Target $ParentId }
+}
+'@
+
+# Mode démo : Microsoft Graph simulé, avec les mêmes identifiants que les données Exchange fictives.
+# GESTIONACCES_DEMO_GRAPH simule les cas particuliers : ModuleMissing, Consent, Cancel, Slow, Empty, Revoked.
+$GraphDemoScript = @'
+$GraphDemo = @{ Connected = $false; Tenant = '00000000-0000-0000-0000-000000000000' }
+$DemoGraphRes = '3d7b2f91-0c4e-4a86-b5d1-9e2f6a8c4b07'
+$DemoExoRes = '8e4c1a73-5b2d-4f90-a6e8-1d3c7b9f2a54'
+$DemoRoles = @{
+    'Mail.Read' = @($DemoGraphRes, 'a1b2c3d4-0001-4000-8000-000000000001')
+    'Mail.Send' = @($DemoGraphRes, 'a1b2c3d4-0002-4000-8000-000000000002')
+    'Calendars.Read' = @($DemoGraphRes, 'a1b2c3d4-0003-4000-8000-000000000003')
+    'User.Read.All' = @($DemoGraphRes, 'a1b2c3d4-0004-4000-8000-000000000004')
+    'full_access_as_app' = @($DemoExoRes, 'a1b2c3d4-0005-4000-8000-000000000005')
+    'Exchange.ManageAsApp' = @($DemoExoRes, 'a1b2c3d4-0006-4000-8000-000000000006')
+}
+$other = '6b2e9d40-3c71-4f58-a1d2-8e0c5b7f4a19'
+$microsoft = 'f8cdef31-a31e-4b4a-93e4-5f571e91255a'
+$DemoSps = @(
+    @('a5d0c2e4-6b13-4f7a-8e29-1c3b5d7f9a20', '3f2a9c1e-7b44-4d0a-9e61-2c8d5f0b7a13', 'Agent IA – Boîtes partagées', $GraphDemo.Tenant, @('Mail.Read', 'Mail.Send')),
+    @('e91b3c57-2a64-4f1d-8c0e-7b5a9d2f6e13', 'c7e4a2b9-1d3f-4e8a-9b6c-5f0d2e7a8c41', 'Archivage Graph', $GraphDemo.Tenant, @('Mail.Read', 'User.Read.All')),
+    @('4c8e1f27-9d35-4b60-a7e2-0f6b3d9c5a18', '8b1d6e02-55c3-4f9a-b2e7-91a4c3d0f6e8', 'Outil de sauvegarde', $other, @('full_access_as_app')),
+    @('d47c1a93-5e2b-4c06-a8f1-3b9e6d2c0f57', '0b6f3d21-9c4e-4a87-b5d2-7e1f0a3c6b94', 'Outil RH', $GraphDemo.Tenant, @()),
+    @('7f3a0d6b-8e21-4c95-b4f7-2a9e1c6d8b30', '5e9b2c47-1a6d-4f83-9c0e-7d4b8a2f6e15', 'Connecteur CRM Fabrikam', $other, @('Calendars.Read')),
+    @('2b6d9e14-c3a8-4f71-8d05-6e1a7c3f9b42', '9a1c5e83-4b7f-4d26-a0e9-3c8f6b2d7e51', 'Signature mail Contoso', $GraphDemo.Tenant, @('User.Read.All')),
+    @('c0e7a3f5-1d49-4b82-9f6c-8a2d5e0b7c63', 'e4d8b1a6-7c2f-4e95-b3a0-9f6c1e5d8a27', 'Northwind – Archivage légal', $other, @('Mail.Read')),
+    @('91f4b6d2-0a3e-4c87-a5b9-2d7e8c1f3a06', '6c3f9a2e-8d15-4b70-9e4a-1b7d5c0f2e88', 'Microsoft Graph Command Line Tools', $microsoft, @()),
+    @($DemoGraphRes, '00000003-0000-0000-c000-000000000000', 'Microsoft Graph', $microsoft, @()),
+    @($DemoExoRes, '00000002-0000-0ff1-ce00-000000000000', 'Office 365 Exchange Online', $microsoft, @())
+) | ForEach-Object {
+    $sp = @{ id = $_[0]; appId = $_[1]; displayName = $_[2]; appOwnerOrganizationId = $_[3]; servicePrincipalType = 'Application'; accountEnabled = $true; Granted = $_[4] }
+    $sp.appRoles = @($DemoRoles.Keys | Where-Object { $DemoRoles[$_][0] -eq $sp.id } | ForEach-Object { @{ id = $DemoRoles[$_][1]; value = $_ } })
+    $sp
+}
+# Inscriptions d'applications du tenant : ID d'objet différent de celui de l'application d'entreprise.
+$DemoApplications = @{
+    '6e1b9d42-7a35-4c80-9f2e-0b8d4a6c1e73' = @{ id = '6e1b9d42-7a35-4c80-9f2e-0b8d4a6c1e73'; appId = '3f2a9c1e-7b44-4d0a-9e61-2c8d5f0b7a13'; displayName = 'Agent IA – Boîtes partagées' }
+    'b3f1c6a2-4e87-4d19-8a50-7c2e9d1f6b38' = @{ id = 'b3f1c6a2-4e87-4d19-8a50-7c2e9d1f6b38'; appId = '0b6f3d21-9c4e-4a87-b5d2-7e1f0a3c6b94'; displayName = 'Outil RH' }
+}
+
+function Get-Module { [CmdletBinding()] param([switch]$ListAvailable, [string]$Name) if ($env:GESTIONACCES_DEMO_GRAPH -ne 'ModuleMissing') { [pscustomobject]@{ Name = $Name } } }
+function Import-Module { [CmdletBinding()] param([string]$Name) }
+function Connect-MgGraph {
+    [CmdletBinding()] param([string[]]$Scopes, [string]$TenantId, [string]$ContextScope, [switch]$NoWelcome)
+    $scenario = [string]$env:GESTIONACCES_DEMO_GRAPH
+    Start-Sleep -Milliseconds $(if ($scenario -eq 'Slow') { 60000 } else { 1200 })
+    if ($scenario -eq 'Consent') { throw 'AADSTS65001: The user or administrator has not consented to use the application.' }
+    if ($scenario -eq 'Cancel') { throw 'User canceled authentication.' }
+    $GraphDemo.Connected = $true
+}
+function Get-MgContext { [pscustomobject]@{ TenantId = $GraphDemo.Tenant; Account = 'admin@contoso-demo.onmicrosoft.com' } }
+# Alias exportés par Microsoft.Graph.Authentication 2.x.
+Set-Alias -Name Connect-Graph -Value Connect-MgGraph
+Set-Alias -Name Disconnect-Graph -Value Disconnect-MgGraph
+Set-Alias -Name Invoke-GraphRequest -Value Invoke-MgGraphRequest
+Set-Alias -Name Invoke-MgRestMethod -Value Invoke-MgGraphRequest
+function Disconnect-MgGraph { [CmdletBinding()] param() $GraphDemo.Connected = $false }
+function Invoke-MgGraphRequest {
+    [CmdletBinding()] param([string]$Method, [string]$Uri)
+    if (-not $GraphDemo.Connected) { throw 'Authentication needed. Please call Connect-MgGraph.' }
+    $notFound = 'Response status code does not indicate success: NotFound (Not Found).'
+    if ($Uri -match '/servicePrincipals\?') {
+        if ($env:GESTIONACCES_DEMO_GRAPH -eq 'Empty') { return @{ value = @($DemoSps | Where-Object { $_.appOwnerOrganizationId -eq $microsoft }) } }
+        return @{ value = $DemoSps }
+    }
+    if ($Uri -match '/servicePrincipals/([0-9a-fA-F-]+)/appRoleAssignments') {
+        $sp = $DemoSps | Where-Object { $_.id -eq $Matches[1] } | Select-Object -First 1
+        if (-not $sp) { throw $notFound }
+        $granted = @($sp.Granted)
+        if ($env:GESTIONACCES_DEMO_GRAPH -eq 'Revoked') { $granted = @($granted | Where-Object { $_ -notmatch '^(Mail|Calendars)\.|^full_access' }) }
+        return @{ value = @($granted | ForEach-Object {
+                    $role = $DemoRoles[$_]
+                    $resource = $DemoSps | Where-Object { $_.id -eq $role[0] } | Select-Object -First 1
+                    @{ appRoleId = $role[1]; resourceId = $resource.id; resourceDisplayName = $resource.displayName }
+                })
+        }
+    }
+    if ($Uri -match '/servicePrincipals/([0-9a-fA-F-]+)\?') {
+        $sp = $DemoSps | Where-Object { $_.id -eq $Matches[1] } | Select-Object -First 1
+        if ($sp) { return $sp } else { throw $notFound }
+    }
+    if ($Uri -match '/applications/([0-9a-fA-F-]+)\?') {
+        $application = $DemoApplications[$Matches[1]]
+        if ($application) { return $application } else { throw $notFound }
+    }
+    throw "Requête non simulée : $Uri"
+}
+'@
+
+if ($GraphWorker) {
+    try {
+        . ([scriptblock]::Create($GraphScript))
+        if ($Demo) { . ([scriptblock]::Create($GraphDemoScript)) }
+        Invoke-GraphWorker -Action $GraphAction -Tenant $GraphTenant -Target $GraphResult -Owner $OwnerWindow -ParentId $GraphParent -IsDemo ([bool]$Demo)
+        exit 0
+    }
+    catch {
+        if ($GraphAction -eq 'Session' -and $GraphResult -and (Test-Path -LiteralPath $GraphResult)) {
+            try {
+                $detail = "$($_.Exception.Message)`r`n$($_.InvocationInfo.PositionMessage)`r`n$($_.ScriptStackTrace)"
+                [System.IO.File]::WriteAllText((Join-Path $GraphResult 'worker-error.txt'), $detail, (New-Object System.Text.UTF8Encoding $false))
+            }
+            catch { }
+        }
+        exit 1
+    }
+}
+#endregion
 
 #region ---------- Moteur Exchange (exécuté dans un runspace dédié) ----------
 $BackendScript = @'
@@ -398,6 +736,18 @@ function Get-AclGroupChoices {
         }
 }
 
+function New-AclScopeGroup {
+    param([string]$GroupName, [string]$Alias, [string]$PrimarySmtpAddress, [bool]$HideFromAddressLists)
+    $groupParams = [ordered]@{ Name = $GroupName; Alias = $Alias; Type = 'Security'; PrimarySmtpAddress = $PrimarySmtpAddress }
+    Write-Cmd ('New-DistributionGroup' + (Format-Params $groupParams))
+    $null = New-DistributionGroup @groupParams -ErrorAction Stop
+    if ($HideFromAddressLists) {
+        Write-Cmd ('Set-DistributionGroup -Identity ' + (Format-Arg $PrimarySmtpAddress) + ' -HiddenFromAddressListsEnabled $true')
+        try { Set-DistributionGroup -Identity $PrimarySmtpAddress -HiddenFromAddressListsEnabled $true -ErrorAction Stop }
+        catch { Write-Warning "Groupe créé, mais il n'a pas pu être masqué du carnet d'adresses : $(Get-AclErrorText $_)" }
+    }
+}
+
 function New-AclPolicy {
     param(
         [string]$AppId, [string]$Description, [string]$AccessRight, [string]$GroupMode,
@@ -405,15 +755,8 @@ function New-AclPolicy {
         [string]$ExistingGroup, [int]$RetryDelaySeconds = 10
     )
     if ($GroupMode -eq 'New') {
-        $groupParams = [ordered]@{ Name = $GroupName; Alias = $Alias; Type = 'Security'; PrimarySmtpAddress = $PrimarySmtpAddress }
-        Write-Cmd ('New-DistributionGroup' + (Format-Params $groupParams))
-        $null = New-DistributionGroup @groupParams -ErrorAction Stop
+        New-AclScopeGroup -GroupName $GroupName -Alias $Alias -PrimarySmtpAddress $PrimarySmtpAddress -HideFromAddressLists $HideFromAddressLists
         $scope = $PrimarySmtpAddress
-        if ($HideFromAddressLists) {
-            Write-Cmd ('Set-DistributionGroup -Identity ' + (Format-Arg $scope) + ' -HiddenFromAddressListsEnabled $true')
-            try { Set-DistributionGroup -Identity $scope -HiddenFromAddressListsEnabled $true -ErrorAction Stop }
-            catch { Write-Warning "Groupe créé, mais il n'a pas pu être masqué du carnet d'adresses : $(Get-AclErrorText $_)" }
-        }
     }
     else {
         $scope = $ExistingGroup
@@ -452,6 +795,258 @@ function Remove-AclPolicy {
     Remove-ApplicationAccessPolicy -Identity $Identity -Confirm:$false -ErrorAction Stop
     $true
 }
+
+# ---------- RBAC for Applications ----------
+
+# Inventaire complet pour la liste de gauche. Un échec côté RBAC ne masque pas les politiques ACL.
+function Get-AclInventory {
+    $policies = @(Get-AclPolicies)
+    $rbac = @()
+    $rbacError = $null
+    try { $rbac = @(Get-RbacApps) }
+    catch { $rbacError = Get-AclErrorText $_ }
+    [pscustomobject]@{ Policies = $policies; Rbac = $rbac; RbacError = $rbacError }
+}
+
+# Extrait le DN du groupe d'un filtre de portée du type « MemberOfGroup -eq '<DN>' » (seule forme gérée par l'app).
+function Get-RbacGroupDn {
+    param([string]$Filter)
+    if ($Filter -match "^\s*\(*\s*MemberOfGroup\s+-eq\s+(?:'((?:[^']|'')+)'|""([^""]+)"")\s*\)*\s*$") {
+        if ($Matches[1]) { return ($Matches[1] -replace "''", "'") }
+        return $Matches[2]
+    }
+    $null
+}
+
+function Get-RbacPropertyText {
+    param($Object, [string[]]$Names)
+    foreach ($name in $Names) {
+        $property = $Object.PSObject.Properties[$name]
+        if ($property -and $property.Value) {
+            $text = [string]$property.Value
+            if ($text) { return $text }
+        }
+    }
+    $null
+}
+
+# La documentation ne décrit pas les propriétés de portée d'une attribution d'application : lecture défensive.
+function Get-RbacScopeInfo {
+    param($Assignment, [hashtable]$ScopesByName)
+    $group = Get-RbacPropertyText $Assignment @('RecipientGroupScope')
+    $au = Get-RbacPropertyText $Assignment @('RecipientAdministrativeUnitScope')
+    $custom = Get-RbacPropertyText $Assignment @('CustomResourceScope', 'CustomRecipientWriteScope')
+    $writeScope = Get-RbacPropertyText $Assignment @('RecipientWriteScope')
+    if ($group) {
+        return [pscustomobject]@{ Kind = 'Group'; Name = $group; Filter = $null; GroupId = $group }
+    }
+    if ($au -or $writeScope -match 'AdministrativeUnit') {
+        $name = if ($au) { $au } else { $custom }
+        return [pscustomobject]@{ Kind = 'AU'; Name = $name; Filter = $null; GroupId = $null }
+    }
+    if ($custom) {
+        $scope = $ScopesByName[$custom]
+        $filter = if ($scope) { [string]$scope.RecipientFilter } else { $null }
+        return [pscustomobject]@{ Kind = 'Custom'; Name = $custom; Filter = $filter; GroupId = (Get-RbacGroupDn $filter) }
+    }
+    [pscustomobject]@{ Kind = 'Org'; Name = $null; Filter = $null; GroupId = $null }
+}
+
+function Get-RbacApps {
+    if (-not (Get-Command Get-ServicePrincipal -ErrorAction SilentlyContinue)) {
+        throw "Les cmdlets RBAC for Applications (Get-ServicePrincipal…) ne sont pas disponibles pour ce compte : il faut le rôle Exchange Administrator ou Organization Management."
+    }
+    Write-Cmd 'Get-ServicePrincipal'
+    $principals = @(Get-ServicePrincipal -ErrorAction Stop)
+    if (-not $principals.Count) { return }
+
+    try {
+        Write-Cmd 'Get-ManagementRoleAssignment -RoleAssigneeType ServicePrincipal'
+        $assignments = @(Get-ManagementRoleAssignment -RoleAssigneeType ServicePrincipal -ErrorAction Stop)
+    }
+    catch {
+        Write-Information -MessageData '(filtre -RoleAssigneeType refusé : lecture de toutes les attributions puis filtrage local)'
+        Write-Cmd "Get-ManagementRoleAssignment | Where-Object { `$_.RoleAssigneeType -eq 'ServicePrincipal' }"
+        $assignments = @(Get-ManagementRoleAssignment -ErrorAction Stop | Where-Object { [string]$_.RoleAssigneeType -eq 'ServicePrincipal' })
+    }
+
+    $scopesByName = @{}
+    $needScopes = @($assignments | Where-Object { Get-RbacPropertyText $_ @('CustomResourceScope', 'CustomRecipientWriteScope') }).Count
+    if ($needScopes) {
+        Write-Cmd 'Get-ManagementScope'
+        foreach ($scope in @(Get-ManagementScope -ErrorAction Stop)) { $scopesByName[[string]$scope.Name] = $scope }
+    }
+
+    foreach ($sp in $principals) {
+        $objectId = [string]$sp.ObjectId
+        $keys = @($objectId, [string]$sp.AppId, [string]$sp.DisplayName, [string]$sp.Identity, [string]$sp.Name) | Where-Object { $_ }
+        $roles = @($assignments | Where-Object { $keys -contains [string]$_.RoleAssigneeName -or $keys -contains [string]$_.RoleAssignee } | ForEach-Object {
+                $info = Get-RbacScopeInfo $_ $scopesByName
+                [pscustomobject]@{
+                    Name        = [string]$_.Name
+                    Role        = [string]$_.Role
+                    ScopeKind   = $info.Kind
+                    ScopeName   = $info.Name
+                    ScopeFilter = $info.Filter
+                    GroupId     = $info.GroupId
+                }
+            })
+        $identity = if ([string]$sp.Identity) { [string]$sp.Identity } else { $objectId }
+        [pscustomobject]@{
+            Identity    = $identity
+            ObjectId    = $objectId
+            AppId       = [string]$sp.AppId
+            DisplayName = [string]$sp.DisplayName
+            Roles       = $roles
+        }
+    }
+}
+
+function Test-RbacAccess {
+    param([string]$Identity, [string[]]$Identities)
+    foreach ($mailbox in $Identities) {
+        Write-Cmd ('Test-ServicePrincipalAuthorization -Identity ' + (Format-Arg $Identity) + ' -Resource ' + (Format-Arg $mailbox))
+        try {
+            $rows = @(Test-ServicePrincipalAuthorization -Identity $Identity -Resource $mailbox -ErrorAction Stop | ForEach-Object {
+                    [pscustomobject]@{ Role = ([string]$_.RoleName -replace '^Application ', ''); InScope = [string]$_.InScope }
+                })
+            $inside = @($rows | Where-Object { $_.InScope -eq 'True' }).Count
+            $outside = @($rows | Where-Object { $_.InScope -eq 'False' }).Count
+            $state = if (-not $rows.Count) { 'Denied' }
+            elseif ($inside -eq $rows.Count) { 'Granted' }
+            elseif ($outside -eq $rows.Count) { 'Denied' }
+            elseif ($inside) { 'Partial' }
+            else { 'Unknown' }
+            $raw = if (-not $rows.Count) { 'aucun rôle RBAC attribué' } else {
+                ($rows | ForEach-Object {
+                        $row = $_
+                        $where = switch ($row.InScope) { 'True' { 'dans la portée' } 'False' { 'hors portée' } default { $row.InScope } }
+                        "$($row.Role) : $where"
+                    }) -join ' ; '
+            }
+            [pscustomobject]@{ Identity = $mailbox; State = $state; Raw = $raw; Error = $null }
+        }
+        catch {
+            [pscustomobject]@{ Identity = $mailbox; State = 'Error'; Raw = $null; Error = (Get-AclErrorText $_) }
+        }
+    }
+}
+
+# Crée (ou réutilise) le principal de service, le groupe, la portée de gestion, puis attribue le rôle.
+function New-RbacConfig {
+    param(
+        [string]$AppId, [string]$ObjectId, [string]$DisplayName, [string]$Role, [string]$GroupMode,
+        [string]$GroupName, [string]$Alias, [string]$PrimarySmtpAddress, [bool]$HideFromAddressLists,
+        [string]$ExistingGroup, [int]$RetryDelaySeconds = 10
+    )
+    # Vérification d'abord : rien n'est créé si l'ID d'objet ne correspond pas au principal déjà enregistré.
+    Write-Cmd 'Get-ServicePrincipal'
+    $sp = @(Get-ServicePrincipal -ErrorAction Stop) | Where-Object { [string]$_.AppId -eq $AppId } | Select-Object -First 1
+    if ($sp -and $ObjectId -and [string]$sp.ObjectId -ne $ObjectId) {
+        throw "Cette application est déjà enregistrée dans Exchange avec l'ID d'objet $($sp.ObjectId), différent de celui saisi ($ObjectId). Vérifiez que vous avez copié l'ID d'objet depuis Entra › Applications d'entreprise (et non depuis Inscriptions d'applications)."
+    }
+
+    $created = $false
+    if ($GroupMode -eq 'New') {
+        New-AclScopeGroup -GroupName $GroupName -Alias $Alias -PrimarySmtpAddress $PrimarySmtpAddress -HideFromAddressLists $HideFromAddressLists
+        $groupId = $PrimarySmtpAddress
+        $created = $true
+    }
+    else { $groupId = $ExistingGroup }
+
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        Write-Cmd ('Get-DistributionGroup -Identity ' + (Format-Arg $groupId))
+        try { $group = Get-DistributionGroup -Identity $groupId -ErrorAction Stop; break }
+        catch {
+            if (-not $created -or $attempt -ge 4) { throw }
+            Write-Warning "Le nouveau groupe n'est pas encore visible ($(Get-AclErrorText $_)). Nouvel essai dans $RetryDelaySeconds s…"
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
+    }
+    $dn = [string]$group.DistinguishedName
+    if (-not $dn) { throw "Le nom unique (DistinguishedName) du groupe « $($group.Name) » n'a pas pu être lu." }
+
+    Write-Cmd 'Get-ManagementScope'
+    $scopes = @(Get-ManagementScope -ErrorAction Stop)
+    # Une portée exclusive ne restreint pas les applications : elle n'est jamais réutilisée.
+    $scope = $scopes | Where-Object { [string]$_.Exclusive -ne 'True' -and (Get-RbacGroupDn ([string]$_.RecipientFilter)) -eq $dn } | Select-Object -First 1
+    if ($scope) {
+        $scopeName = [string]$scope.Name
+        Write-Information -MessageData "(portée de gestion existante réutilisée : $scopeName)"
+    }
+    else {
+        $base = 'Scope_' + ([string]$group.Name -replace '[^A-Za-z0-9_-]', '_')
+        if ($base.Length -gt 58) { $base = $base.Substring(0, 58) }
+        $names = @($scopes | ForEach-Object { [string]$_.Name })
+        $scopeName = $base
+        $suffix = 2
+        while ($names -contains $scopeName) { $scopeName = "${base}_$suffix"; $suffix++ }
+        $scopeParams = [ordered]@{ Name = $scopeName; RecipientRestrictionFilter = "MemberOfGroup -eq '$($dn -replace "'", "''")'" }
+        Write-Cmd ('New-ManagementScope' + (Format-Params $scopeParams))
+        $null = New-ManagementScope @scopeParams -ErrorAction Stop
+        $created = $true
+    }
+
+    if ($sp) { Write-Information -MessageData '(principal de service déjà enregistré dans Exchange : réutilisé)' }
+    else {
+        $spParams = [ordered]@{ AppId = $AppId; ObjectId = $ObjectId }
+        if ($DisplayName) { $spParams.DisplayName = $DisplayName }
+        Write-Cmd ('New-ServicePrincipal' + (Format-Params $spParams))
+        $sp = New-ServicePrincipal @spParams -ErrorAction Stop
+        $created = $true
+    }
+    $app = if ([string]$sp.ObjectId) { [string]$sp.ObjectId } else { $ObjectId }
+
+    $assignParams = [ordered]@{ App = $app; Role = $Role; CustomResourceScope = $scopeName }
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        Write-Cmd ('New-ManagementRoleAssignment' + (Format-Params $assignParams))
+        try { $null = New-ManagementRoleAssignment @assignParams -ErrorAction Stop; break }
+        catch {
+            $reason = Get-AclErrorText $_
+            if (-not $created -or $attempt -ge 4) {
+                if ($created) { throw "Les éléments préalables ont été créés, mais le rôle n'a pas pu être attribué : $reason Réessayez dans quelques minutes : ils seront réutilisés." }
+                throw $reason
+            }
+            Write-Warning "Les objets créés ne sont peut-être pas encore répliqués ($reason). Nouvel essai dans $RetryDelaySeconds s…"
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
+    }
+    [pscustomobject]@{ AppId = $AppId; ObjectId = $app; ScopeName = $scopeName; GroupName = [string]$group.Name; Role = $Role }
+}
+
+function Add-RbacRole {
+    param([string]$App, [string]$Role, [string]$ScopeKind, [string]$ScopeName)
+    $params = [ordered]@{ App = $App; Role = $Role }
+    switch ($ScopeKind) {
+        'Custom' { $params.CustomResourceScope = $ScopeName }
+        'Group' { $params.RecipientGroupScope = $ScopeName }
+        'AU' { $params.RecipientAdministrativeUnitScope = $ScopeName }
+        default { throw "Portée « $ScopeKind » non prise en charge : l'app n'attribue pas de rôle sur toute l'organisation." }
+    }
+    Write-Cmd ('New-ManagementRoleAssignment' + (Format-Params $params))
+    $null = New-ManagementRoleAssignment @params -ErrorAction Stop
+    $true
+}
+
+function Remove-RbacRole {
+    param([string]$Name)
+    Write-Cmd ('Remove-ManagementRoleAssignment -Identity ' + (Format-Arg $Name) + ' -Confirm:$false')
+    Remove-ManagementRoleAssignment -Identity $Name -Confirm:$false -ErrorAction Stop
+    $true
+}
+
+# Retire les rôles puis le principal de service ; le groupe et les portées de gestion sont conservés.
+function Remove-RbacApp {
+    param([string]$Identity, [string[]]$Assignments)
+    foreach ($name in @($Assignments | Where-Object { $_ })) { $null = Remove-RbacRole -Name $name }
+    Write-Cmd ('Remove-ServicePrincipal -Identity ' + (Format-Arg $Identity) + ' -Confirm:$false')
+    Remove-ServicePrincipal -Identity $Identity -Confirm:$false -ErrorAction Stop
+    $true
+}
 '@
 #endregion
 
@@ -482,6 +1077,7 @@ function New-DemoGroup {
         Name = $Name; DisplayName = $Name; Alias = $Alias; PrimarySmtpAddress = $Smtp; Guid = [guid]::NewGuid().ToString()
         RecipientTypeDetails = 'MailUniversalSecurityGroup'; IsValidSecurityPrincipal = $true; IsGroup = $true
         Members = $list; Hidden = $true
+        DistinguishedName = "CN=$Name,OU=contoso-demo.onmicrosoft.com,OU=Microsoft Exchange Hosted Organizations,DC=DEMO,DC=PROD,DC=OUTLOOK,DC=COM"
     }
 }
 
@@ -522,17 +1118,50 @@ $DemoStore.Groups = New-Object System.Collections.ArrayList
 $gAgent = New-DemoGroup 'ACL_AgentIA_BoitesPartagees' 'ACLAgentIABoitesPartagees' 'ACLAgentIABoitesPartagees@contoso-demo.onmicrosoft.com' @('contact@contoso.fr', 'reservations@fabrikam-hotels.com', 'support@contoso.fr')
 $gBackup = New-DemoGroup 'ACL_Sauvegarde_Exclusions' 'ACLSauvegardeExclusions' 'ACLSauvegardeExclusions@contoso-demo.onmicrosoft.com' @('direction@contoso.fr', 'rh@contoso.fr')
 $gArchive = New-DemoGroup 'ACL_Archivage' 'ACLArchivage' 'ACLArchivage@contoso-demo.onmicrosoft.com'
-[void]$DemoStore.Groups.Add($gAgent); [void]$DemoStore.Groups.Add($gBackup); [void]$DemoStore.Groups.Add($gArchive)
+$gGraph = New-DemoGroup 'RBAC_ArchivageGraph' 'RBACArchivageGraph' 'RBACArchivageGraph@contoso-demo.onmicrosoft.com' @('compta@contoso.fr', 'accueil@contoso.fr')
+foreach ($g in @($gAgent, $gBackup, $gArchive, $gGraph)) { [void]$DemoStore.Groups.Add($g) }
 
 $DemoStore.Policies = New-Object System.Collections.ArrayList
 [void]$DemoStore.Policies.Add((New-DemoPolicy '3f2a9c1e-7b44-4d0a-9e61-2c8d5f0b7a13' $gAgent 'RestrictAccess' 'Agent IA – Boîtes partagées'))
 [void]$DemoStore.Policies.Add((New-DemoPolicy '8b1d6e02-55c3-4f9a-b2e7-91a4c3d0f6e8' $gBackup 'DenyAccess' 'Outil de sauvegarde'))
 
+# RBAC for Applications : principaux de service, portées de gestion et attributions de rôles.
+$DemoStore.ServicePrincipals = New-Object System.Collections.ArrayList
+$DemoStore.Scopes = New-Object System.Collections.ArrayList
+$DemoStore.Assignments = New-Object System.Collections.ArrayList
+function New-DemoServicePrincipal {
+    param([string]$AppId, [string]$ObjectId, [string]$DisplayName)
+    $name = if ($DisplayName) { $DisplayName } else { $AppId }
+    [pscustomobject]@{ Identity = $ObjectId; Name = $name; DisplayName = $name; AppId = $AppId; ObjectId = $ObjectId }
+}
+function New-DemoAssignment {
+    param($Principal, [string]$Role, [string]$Scope)
+    $base = "$Role-$($Principal.DisplayName)"
+    $name = $base
+    $i = 2
+    while (@($DemoStore.Assignments | Where-Object { $_.Name -eq $name }).Count) { $name = "$base-$i"; $i++ }
+    [pscustomobject]@{
+        Name = $name; Identity = $name; Role = $Role; RoleAssignee = $Principal.ObjectId; RoleAssigneeName = $Principal.ObjectId
+        RoleAssigneeType = 'ServicePrincipal'; CustomResourceScope = $Scope; RecipientWriteScope = 'CustomRecipientScope'; Enabled = $true
+    }
+}
+$spGraph = New-DemoServicePrincipal 'c7e4a2b9-1d3f-4e8a-9b6c-5f0d2e7a8c41' 'e91b3c57-2a64-4f1d-8c0e-7b5a9d2f6e13' 'Archivage Graph'
+[void]$DemoStore.ServicePrincipals.Add($spGraph)
+[void]$DemoStore.Scopes.Add([pscustomobject]@{ Name = 'Scope_RBAC_ArchivageGraph'; RecipientFilter = "MemberOfGroup -eq '$($gGraph.DistinguishedName)'"; Exclusive = $false; ScopeRestrictionType = 'RecipientScope' })
+[void]$DemoStore.Assignments.Add((New-DemoAssignment $spGraph 'Application Mail.Read' 'Scope_RBAC_ArchivageGraph'))
+
 function Find-DemoRecipient {
     param([string]$Id)
     @($DemoStore.Mailboxes) + @($DemoStore.Groups) | Where-Object {
-        $_.PrimarySmtpAddress -eq $Id -or $_.Name -eq $Id -or $_.DisplayName -eq $Id -or $_.Alias -eq $Id -or $_.Guid -eq $Id
+        $_.PrimarySmtpAddress -eq $Id -or $_.Name -eq $Id -or $_.DisplayName -eq $Id -or $_.Alias -eq $Id -or $_.Guid -eq $Id -or
+        ($_.DistinguishedName -and $_.DistinguishedName -eq $Id)
     } | Select-Object -First 1
+}
+function Find-DemoPrincipal {
+    param([string]$Id)
+    $sp = $DemoStore.ServicePrincipals | Where-Object { $_.ObjectId -eq $Id -or $_.AppId -eq $Id -or $_.DisplayName -eq $Id -or $_.Identity -eq $Id } | Select-Object -First 1
+    if (-not $sp) { Stop-Demo 'ManagementObjectNotFoundException' "Le principal de service « $Id » est introuvable." }
+    $sp
 }
 function Find-DemoGroup {
     param([string]$Id)
@@ -667,6 +1296,107 @@ function Get-Recipient {
     $r = Find-DemoRecipient $Identity
     if (-not $r) { Stop-Demo 'ManagementObjectNotFoundException' "Le destinataire « $Identity » est introuvable." }
     $r
+}
+
+function Get-ServicePrincipal {
+    [CmdletBinding()] param([string]$Identity)
+    Assert-DemoConnected; Wait-Demo
+    if ($Identity) { return (Find-DemoPrincipal $Identity) }
+    @($DemoStore.ServicePrincipals)
+}
+function New-ServicePrincipal {
+    [CmdletBinding()] param([string]$AppId, [string]$ObjectId, [string]$DisplayName)
+    Assert-DemoConnected; Wait-Demo 400 800
+    if (@($DemoStore.ServicePrincipals | Where-Object { $_.AppId -eq $AppId -or $_.ObjectId -eq $ObjectId }).Count) {
+        Stop-Demo 'ADObjectAlreadyExistsException' "Un principal de service existe déjà pour l'application $AppId."
+    }
+    $sp = New-DemoServicePrincipal $AppId $ObjectId $DisplayName
+    [void]$DemoStore.ServicePrincipals.Add($sp)
+    $sp
+}
+function Remove-ServicePrincipal {
+    [CmdletBinding(SupportsShouldProcess = $true)] param([string]$Identity)
+    Assert-DemoConnected; Wait-Demo
+    $sp = Find-DemoPrincipal $Identity
+    $DemoStore.ServicePrincipals.Remove($sp)
+    foreach ($a in @($DemoStore.Assignments | Where-Object { $_.RoleAssignee -eq $sp.ObjectId })) { $DemoStore.Assignments.Remove($a) }
+}
+function Get-ManagementScope {
+    [CmdletBinding()] param([string]$Identity)
+    Assert-DemoConnected; Wait-Demo
+    $items = @($DemoStore.Scopes)
+    if ($Identity) {
+        $items = @($items | Where-Object { $_.Name -eq $Identity })
+        if (-not $items.Count) { Stop-Demo 'ManagementObjectNotFoundException' "La portée de gestion « $Identity » est introuvable." }
+    }
+    $items
+}
+function New-ManagementScope {
+    [CmdletBinding()] param([string]$Name, [string]$RecipientRestrictionFilter)
+    Assert-DemoConnected; Wait-Demo
+    if ($Name.Length -gt 64) { Stop-Demo 'ArgumentException' "Le nom « $Name » dépasse 64 caractères." }
+    if (@($DemoStore.Scopes | Where-Object { $_.Name -eq $Name }).Count) { Stop-Demo 'ADObjectAlreadyExistsException' "La portée « $Name » existe déjà." }
+    $s = [pscustomobject]@{ Name = $Name; RecipientFilter = $RecipientRestrictionFilter; Exclusive = $false; ScopeRestrictionType = 'RecipientScope' }
+    [void]$DemoStore.Scopes.Add($s)
+    $s
+}
+function Get-ManagementRoleAssignment {
+    [CmdletBinding()] param([string]$Identity, [string]$RoleAssigneeType, [string]$Role)
+    Assert-DemoConnected; Wait-Demo 300 700
+    # Attributions d'administrateurs fictives : vérifient le filtrage sur RoleAssigneeType.
+    $admins = @(
+        [pscustomobject]@{ Name = 'Mail Recipients-Organization Management'; Role = 'Mail Recipients'; RoleAssignee = 'Organization Management'; RoleAssigneeName = 'Organization Management'; RoleAssigneeType = 'RoleGroup'; RecipientWriteScope = 'Organization' },
+        [pscustomobject]@{ Name = 'MyBaseOptions-Default Role Assignment Policy'; Role = 'MyBaseOptions'; RoleAssignee = 'Default Role Assignment Policy'; RoleAssigneeName = 'Default Role Assignment Policy'; RoleAssigneeType = 'RoleAssignmentPolicy'; RecipientWriteScope = 'Self' }
+    )
+    $items = @($admins) + @($DemoStore.Assignments)
+    if ($RoleAssigneeType) { $items = @($items | Where-Object { $_.RoleAssigneeType -eq $RoleAssigneeType }) }
+    if ($Role) { $items = @($items | Where-Object { $_.Role -eq $Role }) }
+    if ($Identity) { $items = @($items | Where-Object { $_.Name -eq $Identity }) }
+    $items
+}
+function New-ManagementRoleAssignment {
+    [CmdletBinding()] param([string]$Name, [string]$Role, [string]$App, [string]$CustomResourceScope, [string]$RecipientGroupScope, [string]$RecipientAdministrativeUnitScope)
+    Assert-DemoConnected; Wait-Demo 500 900
+    $sp = Find-DemoPrincipal $App
+    if ($Role -notlike 'Application *') { Stop-Demo 'ArgumentException' "Le rôle « $Role » n'est pas un rôle d'application." }
+    if ($CustomResourceScope -and -not @($DemoStore.Scopes | Where-Object { $_.Name -eq $CustomResourceScope }).Count) {
+        Stop-Demo 'ManagementObjectNotFoundException' "La portée de gestion « $CustomResourceScope » est introuvable."
+    }
+    if (@($DemoStore.Assignments | Where-Object { $_.RoleAssignee -eq $sp.ObjectId -and $_.Role -eq $Role -and $_.CustomResourceScope -eq $CustomResourceScope }).Count) {
+        Stop-Demo 'ADObjectAlreadyExistsException' "Le rôle « $Role » est déjà attribué à « $($sp.DisplayName) » sur cette portée."
+    }
+    $a = New-DemoAssignment $sp $Role $CustomResourceScope
+    [void]$DemoStore.Assignments.Add($a)
+    $a
+}
+function Remove-ManagementRoleAssignment {
+    [CmdletBinding(SupportsShouldProcess = $true)] param([string]$Identity)
+    Assert-DemoConnected; Wait-Demo
+    $a = $DemoStore.Assignments | Where-Object { $_.Name -eq $Identity } | Select-Object -First 1
+    if (-not $a) { Stop-Demo 'ManagementObjectNotFoundException' "L'attribution de rôle « $Identity » est introuvable." }
+    $DemoStore.Assignments.Remove($a)
+}
+function Test-ServicePrincipalAuthorization {
+    [CmdletBinding()] param([string]$Identity, [string]$Resource)
+    Assert-DemoConnected; Wait-Demo 150 350
+    $sp = Find-DemoPrincipal $Identity
+    $mbx = $DemoStore.Mailboxes | Where-Object { $_.PrimarySmtpAddress -eq $Resource -or $_.Name -eq $Resource -or $_.Alias -eq $Resource } | Select-Object -First 1
+    if ($Resource -and -not $mbx) { Stop-Demo 'ManagementObjectNotFoundException' "La boîte aux lettres « $Resource » est introuvable." }
+    foreach ($a in @($DemoStore.Assignments | Where-Object { $_.RoleAssignee -eq $sp.ObjectId })) {
+        $scope = $DemoStore.Scopes | Where-Object { $_.Name -eq $a.CustomResourceScope } | Select-Object -First 1
+        $inScope = 'Not Run'
+        if ($mbx) {
+            $inScope = $false
+            if ($scope -and $scope.RecipientFilter -match "MemberOfGroup -eq '(.+)'$") {
+                $g = Find-DemoRecipient ($Matches[1] -replace "''", "'")
+                $inScope = [bool]($g -and $g.Members -contains $mbx.PrimarySmtpAddress)
+            }
+        }
+        [pscustomobject]@{
+            RoleName = $a.Role; GrantedPermissions = ($a.Role -replace '^Application ', ''); AllowedResourceScope = $a.CustomResourceScope
+            ScopeType = 'CustomRecipientScope'; InScope = $inScope
+        }
+    }
 }
 '@
 #endregion
@@ -977,7 +1707,7 @@ function Get-Recipient {
         <Border x:Name="DemoBadge" DockPanel.Dock="Left" Visibility="Collapsed" Background="#FFF3D6" CornerRadius="3" Padding="6,2" Margin="12,0,0,0" VerticalAlignment="Center">
           <TextBlock Text="MODE DÉMO · données fictives" Foreground="#8A5300" FontSize="11" FontWeight="SemiBold"/>
         </Border>
-        <TextBlock Text="Exchange Online · Application Access Policies" Foreground="#5A6573" Margin="12,1,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <TextBlock Text="Exchange Online · ACL et RBAC for Applications" Foreground="#5A6573" Margin="12,1,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Border>
 
@@ -1040,16 +1770,19 @@ function Get-Recipient {
                 <TextBlock Text="Applications" FontSize="15" FontWeight="SemiBold"/>
                 <TextBlock x:Name="PolicyCount" Foreground="#5A6573" Margin="8,0,0,1" VerticalAlignment="Bottom"/>
               </StackPanel>
-              <Button x:Name="RefreshBtn" Style="{StaticResource GhostBtn}" HorizontalAlignment="Right" Height="28" Padding="8,0" ToolTip="Recharger les politiques d'accès (F5)">
+              <Button x:Name="RefreshBtn" Style="{StaticResource GhostBtn}" HorizontalAlignment="Right" Height="28" Padding="8,0" ToolTip="Recharger les politiques ACL et les rôles RBAC (F5)">
                 <StackPanel Orientation="Horizontal">
                   <TextBlock Text="&#xE72C;" FontFamily="{StaticResource Icons}" FontSize="12" VerticalAlignment="Center"/>
                   <TextBlock Text="Actualiser" Margin="6,0,0,0" FontWeight="Normal"/>
                 </StackPanel>
               </Button>
             </Grid>
-            <TextBlock Text="Une ligne par politique d'accès : application Entra + groupe de portée." Foreground="#5A6573" FontSize="12" TextWrapping="Wrap" Margin="0,4,4,0"/>
-            <Button x:Name="NewPolicyBtn" Style="{StaticResource Btn}" Content="Nouvelle politique…" HorizontalAlignment="Stretch" Margin="0,12,4,0"/>
+            <TextBlock Text="Une ligne par configuration : politique ACL ou rôles RBAC d'une application Entra." Foreground="#5A6573" FontSize="12" TextWrapping="Wrap" Margin="0,4,4,0"/>
+            <Button x:Name="NewPolicyBtn" Style="{StaticResource Btn}" Content="Nouvelle configuration…" HorizontalAlignment="Stretch" Margin="0,12,4,0"/>
           </StackPanel>
+          <Border x:Name="RbacNotice" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF3D6" CornerRadius="4" Padding="10,8" Margin="16,0,12,8">
+            <TextBlock x:Name="RbacNoticeText" TextWrapping="Wrap" FontSize="12" Foreground="#5C3A00"/>
+          </Border>
           <Grid>
             <ListBox x:Name="PolicyList" BorderThickness="0" Background="Transparent" Padding="0,2"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ItemContainerStyle="{StaticResource PolicyItem}">
@@ -1059,10 +1792,13 @@ function Get-Recipient {
                     <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding AppId}" FontFamily="{StaticResource Mono}" FontSize="11" Foreground="#5A6573" Margin="0,2,0,0"/>
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                      <Border CornerRadius="3" Padding="4,0" BorderThickness="1" BorderBrush="{Binding KindFg}" Margin="0,0,6,0" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Kind}" FontSize="10" FontWeight="SemiBold" Foreground="{Binding KindFg}"/>
+                      </Border>
                       <Border CornerRadius="3" Padding="5,1" Background="{Binding BadgeBg}">
                         <TextBlock Text="{Binding AccessLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding BadgeFg}"/>
                       </Border>
-                      <TextBlock Text="{Binding ScopeName}" FontSize="11" Foreground="#5A6573" Margin="6,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="170"/>
+                      <TextBlock Text="{Binding ScopeName}" FontSize="11" Foreground="#5A6573" Margin="6,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="130"/>
                     </StackPanel>
                     <TextBlock Text="{Binding WarnText}" FontSize="11" Foreground="#B42318" Margin="0,4,0,0">
                       <TextBlock.Style>
@@ -1095,12 +1831,12 @@ function Get-Recipient {
               </StackPanel>
             </StackPanel>
             <StackPanel x:Name="PolicyEmpty" Visibility="Collapsed" Margin="16,12,16,0">
-              <TextBlock Text="Aucune politique d'accès dans ce tenant" FontWeight="SemiBold" TextWrapping="Wrap"/>
-              <TextBlock TextWrapping="Wrap" Foreground="#5A6573" Margin="0,4,0,0" Text="Sans politique, une application disposant de permissions Mail.* « Application » peut accéder à toutes les boîtes aux lettres du tenant."/>
-              <Button x:Name="EmptyCreateBtn" Style="{StaticResource PrimaryBtn}" Content="Créer une politique" HorizontalAlignment="Left" Margin="0,12,0,0"/>
+              <TextBlock Text="Aucune application encadrée dans ce tenant" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock TextWrapping="Wrap" Foreground="#5A6573" Margin="0,4,0,0" Text="Sans politique ACL ni rôle RBAC, une application disposant de permissions Mail.* « Application » dans Entra peut accéder à toutes les boîtes aux lettres du tenant."/>
+              <Button x:Name="EmptyCreateBtn" Style="{StaticResource PrimaryBtn}" Content="Nouvelle configuration" HorizontalAlignment="Left" Margin="0,12,0,0"/>
             </StackPanel>
             <StackPanel x:Name="PolicyError" Visibility="Collapsed" Margin="16,12,16,0">
-              <TextBlock Text="Impossible de charger les politiques" FontWeight="SemiBold" Foreground="#B42318" TextWrapping="Wrap"/>
+              <TextBlock Text="Impossible de charger les applications" FontWeight="SemiBold" Foreground="#B42318" TextWrapping="Wrap"/>
               <TextBlock x:Name="PolicyErrorText" TextWrapping="Wrap" Margin="0,4,0,0"/>
               <Button x:Name="PolicyRetryBtn" Style="{StaticResource Btn}" Content="Réessayer" HorizontalAlignment="Left" Margin="0,12,0,0"/>
             </StackPanel>
@@ -1116,7 +1852,10 @@ function Get-Recipient {
         </StackPanel>
 
         <!-- Détail d'une politique -->
-        <DockPanel x:Name="DetailView" Visibility="Collapsed" Margin="28,22,28,18">
+        <!-- La hauteur suit la fenêtre (la liste des boîtes remplit l'espace) sans descendre sous MinHeight : au-delà, le panneau défile. -->
+        <ScrollViewer x:Name="DetailView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Border x:Name="DetailBody" MinHeight="560">
+        <DockPanel Margin="28,22,28,18">
           <Grid DockPanel.Dock="Top">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/>
@@ -1136,28 +1875,86 @@ function Get-Recipient {
                   <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
-                  <RowDefinition Height="28"/>
-                  <RowDefinition Height="26"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
-                <TextBlock Text="ID d'application" Foreground="#5A6573" VerticalAlignment="Center"/>
-                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <TextBlock Text="ID d'application" Foreground="#5A6573" VerticalAlignment="Center" Height="28" Padding="0,6,0,0"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Height="28">
                   <TextBlock x:Name="DetailAppId" FontFamily="{StaticResource Mono}" FontSize="12" VerticalAlignment="Center"/>
                   <Button x:Name="CopyAppIdBtn" Style="{StaticResource GhostBtn}" Content="Copier" Height="26" Padding="8,0" Margin="6,0,0,0" FontWeight="Normal"/>
                 </StackPanel>
-                <TextBlock Grid.Row="1" Text="Groupe de portée" Foreground="#5A6573" VerticalAlignment="Center"/>
-                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailGroup" FontFamily="{StaticResource Mono}" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Row="1" x:Name="DetailObjectIdLabel" Text="ID d'objet" Foreground="#5A6573" Height="26" Padding="0,5,0,0" TextTrimming="CharacterEllipsis"
+                           ToolTip="ID d'objet du principal de service, page Entra › Applications d'entreprise"/>
+                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailObjectId" FontFamily="{StaticResource Mono}" FontSize="12" Height="26" Padding="0,6,0,0"/>
+                <TextBlock Grid.Row="2" x:Name="DetailGroupLabel" Text="Groupe de portée" Foreground="#5A6573" Height="26" Padding="0,5,0,0"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailGroup" FontFamily="{StaticResource Mono}" FontSize="12" Height="26" Padding="0,6,0,0" TextTrimming="CharacterEllipsis"/>
               </Grid>
             </StackPanel>
-            <Button Grid.Column="1" x:Name="DeletePolicyBtn" Style="{StaticResource DangerGhostBtn}" Content="Supprimer la politique…" VerticalAlignment="Top" FontWeight="Normal" Margin="16,0,0,0"/>
+            <StackPanel Grid.Column="1" Margin="16,0,0,0">
+              <Button x:Name="MigrateBtn" Style="{StaticResource GhostBtn}" Content="Passer en RBAC…" FontWeight="Normal" HorizontalAlignment="Right"
+                      ToolTip="Créer la configuration RBAC équivalente (même application, même groupe)"/>
+              <Button x:Name="DeletePolicyBtn" Style="{StaticResource DangerGhostBtn}" Content="Supprimer la politique…" FontWeight="Normal" HorizontalAlignment="Right" Margin="0,4,0,0"/>
+            </StackPanel>
           </Grid>
 
-          <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="#5A6573" FontSize="12" Margin="0,10,0,0"
-                     Text="Après une modification, comptez jusqu'à 1 heure avant qu'elle s'applique aux appels Microsoft Graph, même si le test indique déjà le bon résultat."/>
+          <Border x:Name="DetailNoteBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF3D6" CornerRadius="4" Padding="12,9" Margin="0,12,0,0">
+            <DockPanel>
+              <Button x:Name="EntraCheckBtn" DockPanel.Dock="Right" Style="{StaticResource Btn}" Visibility="Collapsed" Margin="14,0,0,0" VerticalAlignment="Top"
+                      Content="Vérifier dans Entra ID"/>
+              <TextBlock x:Name="DetailNoteText" TextWrapping="Wrap" Foreground="#3D2A00" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
+
+          <TextBlock x:Name="DelayNote" DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="#5A6573" FontSize="12" Margin="0,10,0,0"/>
+
+          <!-- Rôles RBAC de l'application -->
+          <StackPanel x:Name="RbacPanel" DockPanel.Dock="Top" Visibility="Collapsed" Margin="0,20,0,0">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="Rôles Exchange attribués" FontSize="15" FontWeight="SemiBold"/>
+              <TextBlock x:Name="RbacRoleCount" Foreground="#5A6573" Margin="8,0,0,1" VerticalAlignment="Bottom"/>
+            </StackPanel>
+            <Border BorderBrush="#D9DEE4" BorderThickness="1" CornerRadius="4" Background="#FFFFFF" Margin="0,8,0,0">
+              <StackPanel>
+                <ItemsControl x:Name="RbacRoles">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border BorderBrush="#EDF0F3" BorderThickness="0,0,0,1" Padding="12,6,6,6">
+                        <Grid>
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="210"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                          </Grid.ColumnDefinitions>
+                          <TextBlock Text="{Binding ShortRole}" FontWeight="SemiBold" VerticalAlignment="Center" ToolTip="{Binding Role}" TextTrimming="CharacterEllipsis"/>
+                          <TextBlock Grid.Column="1" Text="{Binding ScopeText}" Foreground="{Binding ScopeFg}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding ScopeTip}"/>
+                          <Button Grid.Column="2" Style="{StaticResource DangerGhostBtn}" Content="Retirer…" Height="26" FontWeight="Normal" Tag="{Binding}"
+                                  ToolTip="Retirer ce rôle à l'application"/>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock x:Name="RbacRolesEmpty" Visibility="Collapsed" TextWrapping="Wrap" Margin="12,10" Foreground="#5A6573"
+                           Text="Aucun rôle : l'application est enregistrée dans Exchange mais RBAC ne lui donne accès à aucune boîte."/>
+                <DockPanel x:Name="RbacAddRow" Margin="12,8,12,10">
+                  <TextBlock Text="Ajouter un rôle" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                  <ComboBox x:Name="RbacRoleCombo" Width="330" Height="30" VerticalContentAlignment="Center" Padding="8,0"
+                            DisplayMemberPath="Label" AutomationProperties.Name="Rôle à ajouter"/>
+                  <Button x:Name="RbacAddRoleBtn" Style="{StaticResource Btn}" Content="Ajouter" Height="30" Margin="8,0,0,0" ToolTipService.ShowOnDisabled="True"/>
+                  <TextBlock x:Name="RbacAddRoleNote" Foreground="#5A6573" FontSize="12" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
 
           <StackPanel DockPanel.Dock="Top" Margin="0,22,0,10">
             <StackPanel Orientation="Horizontal">
               <TextBlock x:Name="MembersHeading" FontSize="15" FontWeight="SemiBold"/>
               <TextBlock x:Name="MemberCount" Foreground="#5A6573" Margin="8,0,0,1" VerticalAlignment="Bottom"/>
+              <TextBlock x:Name="RbacScopeLabel" Visibility="Collapsed" Text="Portée :" Foreground="#5A6573" Margin="20,0,6,0" VerticalAlignment="Center"/>
+              <ComboBox x:Name="RbacScopePicker" Visibility="Collapsed" Width="280" Height="28" VerticalContentAlignment="Center" Padding="8,0"
+                        DisplayMemberPath="Label" AutomationProperties.Name="Portée affichée"/>
             </StackPanel>
             <Grid Margin="0,10,0,0">
               <Grid.ColumnDefinitions>
@@ -1239,6 +2036,10 @@ function Get-Recipient {
                               <Setter TargetName="PillText" Property="Foreground" Value="#B42318"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding AccessState}" Value="Unknown">
+                              <Setter TargetName="Pill" Property="Background" Value="#FFF3D6"/>
+                              <Setter TargetName="PillText" Property="Foreground" Value="#8A5300"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding AccessState}" Value="Partial">
                               <Setter TargetName="Pill" Property="Background" Value="#FFF3D6"/>
                               <Setter TargetName="PillText" Property="Foreground" Value="#8A5300"/>
                             </DataTrigger>
@@ -1340,24 +2141,77 @@ function Get-Recipient {
             </Border>
           </Grid>
         </DockPanel>
+        </Border>
+        </ScrollViewer>
 
         <!-- Formulaire : nouvelle politique -->
         <ScrollViewer x:Name="PolicyFormView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <StackPanel Margin="28,22,28,28" MaxWidth="680" HorizontalAlignment="Left">
-            <TextBlock Text="Nouvelle politique d'accès" FontSize="22" FontWeight="SemiBold"/>
+            <TextBlock x:Name="FTitle" Text="Nouvelle configuration d'accès" FontSize="22" FontWeight="SemiBold"/>
             <TextBlock TextWrapping="Wrap" Foreground="#5A6573" Margin="0,6,0,0"
                        Text="Limite les boîtes aux lettres qu'une application Entra peut lire ou modifier avec ses permissions « Application » (Microsoft Graph, EWS)."/>
 
-            <TextBlock Text="Application" FontSize="15" FontWeight="SemiBold" Margin="0,26,0,0"/>
-            <TextBlock Text="ID d'application (client)" FontWeight="SemiBold" Margin="0,12,0,0"/>
+            <TextBlock Text="Méthode" FontSize="15" FontWeight="SemiBold" Margin="0,26,0,10"/>
+            <RadioButton x:Name="FMechRbac" GroupName="Mech" IsChecked="True" Style="{StaticResource ChoiceRadio}"
+                         Tag="RBAC for Applications (recommandé)" Content="Un rôle Exchange (ex. Mail.Read) attribué à l'application, limité aux boîtes d'un groupe. Méthode qui remplace les Application Access Policies."/>
+            <RadioButton x:Name="FMechAcl" GroupName="Mech" Style="{StaticResource ChoiceRadio}"
+                         Tag="Application Access Policy (ACL)" Content="Ancienne méthode : restreint les permissions Mail.* déjà accordées à l'application dans Entra ID."/>
+
+            <TextBlock Text="Application" FontSize="15" FontWeight="SemiBold" Margin="0,22,0,0"/>
+            <TextBlock Text="Application Entra" FontWeight="SemiBold" Margin="0,12,0,0"/>
+            <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+              <Button x:Name="FEntraLoadBtn" Style="{StaticResource Btn}" Content="Charger les applications Entra ID" MinWidth="250"/>
+              <Grid x:Name="FEntraPickPanel" Visibility="Collapsed" Width="600">
+                <ComboBox x:Name="FEntraApp" Height="34" VerticalContentAlignment="Center" Padding="8,0" MaxDropDownHeight="380"
+                          IsTextSearchEnabled="True" TextSearch.TextPath="DisplayName" AutomationProperties.Name="Application Entra">
+                  <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                      <Grid ToolTip="{Binding Tip}">
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="240"/>
+                          <ColumnDefinition Width="Auto"/>
+                          <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="{Binding AppId}" FontFamily="{StaticResource Mono}" FontSize="11" Foreground="#5A6573" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                        <Border Grid.Column="2" BorderBrush="{Binding TagBorder}" BorderThickness="1" CornerRadius="3" Padding="5,0" Margin="10,0,0,0" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Configured}" FontSize="11" Foreground="#0E6B6B"/>
+                        </Border>
+                      </Grid>
+                    </DataTemplate>
+                  </ComboBox.ItemTemplate>
+                </ComboBox>
+                <TextBlock x:Name="FEntraPlaceholder" Text="Choisissez une application…" Foreground="#5A6573" Margin="10,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+              </Grid>
+              <Button x:Name="FEntraActionBtn" Style="{StaticResource GhostBtn}" Content="Actualiser" Visibility="Collapsed" Margin="6,0,0,0" FontWeight="Normal"/>
+            </StackPanel>
+            <TextBlock x:Name="FEntraStatus" Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+            <TextBlock Text="ID d'application (client)" FontWeight="SemiBold" Margin="0,14,0,0"/>
             <TextBox x:Name="FAppId" Style="{StaticResource Field}" FontFamily="{StaticResource Mono}" Margin="0,6,0,0" Width="400" HorizontalAlignment="Left"
                      AutomationProperties.HelpText="00000000-0000-0000-0000-000000000000"/>
             <TextBlock x:Name="FAppIdError" Visibility="Collapsed" Foreground="#B42318" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
             <TextBlock Text="Entra ID › Inscriptions d'applications › votre application › Vue d'ensemble." Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
 
-            <TextBlock Text="Description" FontWeight="SemiBold" Margin="0,14,0,0"/>
+            <StackPanel x:Name="FObjectIdPanel">
+              <TextBlock Text="ID d'objet de l'application d'entreprise" FontWeight="SemiBold" Margin="0,14,0,0"/>
+              <TextBox x:Name="FObjectId" Style="{StaticResource Field}" FontFamily="{StaticResource Mono}" Margin="0,6,0,0" Width="400" HorizontalAlignment="Left"
+                       AutomationProperties.HelpText="00000000-0000-0000-0000-000000000000"/>
+              <TextBlock x:Name="FObjectIdError" Visibility="Collapsed" Foreground="#B42318" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="FObjectIdHelp" Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"
+                         Text="Entra ID › Applications d'entreprise › votre application › Vue d'ensemble › ID d'objet. Ce n'est pas l'« ID d'objet » de la page Inscriptions d'applications."/>
+            </StackPanel>
+
+            <TextBlock x:Name="FDescLabel" Text="Nom affiché" FontWeight="SemiBold" Margin="0,14,0,0"/>
             <TextBox x:Name="FDescription" Style="{StaticResource Field}" Margin="0,6,0,0"/>
-            <TextBlock Text="Nom affiché dans la liste des applications. Reprend le nom du groupe tant que vous ne le modifiez pas." Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+            <TextBlock x:Name="FDescHelp" Text="Nom affiché dans la liste des applications. Reprend le nom du groupe tant que vous ne le modifiez pas." Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+            <StackPanel x:Name="FRolePanel">
+              <TextBlock Text="Rôle Exchange" FontWeight="SemiBold" Margin="0,14,0,0"/>
+              <ComboBox x:Name="FRole" Height="32" Margin="0,6,0,0" Width="400" HorizontalAlignment="Left" VerticalContentAlignment="Center" Padding="8,0"
+                        DisplayMemberPath="Label" AutomationProperties.Name="Rôle Exchange"/>
+              <TextBlock Text="Permission accordée à l'application, uniquement sur les boîtes membres du groupe ci-dessous. Choisissez la même que celle dont l'application a besoin dans Entra." Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
 
             <TextBlock Text="Groupe de portée" FontSize="15" FontWeight="SemiBold" Margin="0,28,0,0"/>
             <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
@@ -1403,14 +2257,22 @@ function Get-Recipient {
               <ComboBox x:Name="FExisting" Height="32" Margin="0,6,0,0" VerticalContentAlignment="Center" Padding="8,0"
                         DisplayMemberPath="Label" IsTextSearchEnabled="True" TextSearch.TextPath="Name" AutomationProperties.Name="Groupe existant"/>
               <TextBlock x:Name="FExistingStatus" Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
-              <TextBlock Text="Seuls ces groupes sont acceptés par Exchange : un groupe Microsoft 365 (GroupMailbox) est refusé car IsValidSecurityPrincipal = False." Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="FExistingNote" Foreground="#5A6573" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
             </StackPanel>
 
-            <TextBlock Text="Type d'accès" FontSize="15" FontWeight="SemiBold" Margin="0,28,0,10"/>
-            <RadioButton x:Name="FRestrict" GroupName="Right" IsChecked="True" Style="{StaticResource ChoiceRadio}"
-                         Tag="Restreindre l'application à ce groupe (RestrictAccess)" Content="L'application n'accède qu'aux boîtes membres du groupe. C'est le cas habituel."/>
-            <RadioButton x:Name="FDeny" GroupName="Right" Style="{StaticResource ChoiceRadio}"
-                         Tag="Exclure ce groupe (DenyAccess)" Content="L'application accède à toutes les boîtes du tenant, sauf celles membres du groupe."/>
+            <StackPanel x:Name="FAccessPanel">
+              <TextBlock Text="Type d'accès" FontSize="15" FontWeight="SemiBold" Margin="0,28,0,10"/>
+              <RadioButton x:Name="FRestrict" GroupName="Right" IsChecked="True" Style="{StaticResource ChoiceRadio}"
+                           Tag="Restreindre l'application à ce groupe (RestrictAccess)" Content="L'application n'accède qu'aux boîtes membres du groupe. C'est le cas habituel."/>
+              <RadioButton x:Name="FDeny" GroupName="Right" Style="{StaticResource ChoiceRadio}"
+                           Tag="Exclure ce groupe (DenyAccess)" Content="L'application accède à toutes les boîtes du tenant, sauf celles membres du groupe."/>
+            </StackPanel>
+
+            <Border x:Name="FRbacWarn" Background="#FFF3D6" CornerRadius="4" Padding="12,10" Margin="0,22,0,0">
+              <TextBlock TextWrapping="Wrap" Foreground="#3D2A00">
+                <Bold>Étape suivante, dans Entra ID.</Bold> Le rôle RBAC s'ajoute aux permissions accordées dans Entra : tant que l'application garde la permission Mail.* « Application » avec consentement administrateur, elle accède toujours à toutes les boîtes. Retirez-la ensuite dans Inscriptions d'applications › Autorisations de l'API.
+              </TextBlock>
+            </Border>
 
             <TextBlock Text="Commandes qui seront exécutées" FontWeight="SemiBold" Margin="0,22,0,6"/>
             <Border Background="#F4F6F8" BorderBrush="#D9DEE4" BorderThickness="1" CornerRadius="4" Padding="12,10">
@@ -1547,8 +2409,31 @@ $App = @{
     LogCount         = 0
     LogVisible       = $false
     EmptyAction      = $null
+    RbacTarget       = $null   # groupe de portée RBAC dont les boîtes sont affichées
+    PickerSuppress   = $false
+    Entra            = $null   # applications d'entreprise lues dans Entra ID (Microsoft Graph)
+    Graph            = $null   # processus Microsoft Graph (session)
+    EntraChecks      = $null
 }
 $BrushConverter = New-Object System.Windows.Media.BrushConverter
+
+# Rôles d'application Exchange proposés (préfixe « Application » dans Exchange).
+$RbacRoleCatalog = @(
+    @('Mail.Read', 'lire les messages'),
+    @('Mail.ReadBasic', 'lire les messages sans corps ni pièces jointes'),
+    @('Mail.ReadWrite', 'lire et modifier les messages'),
+    @('Mail.Send', 'envoyer des messages'),
+    @('MailboxSettings.Read', 'lire les paramètres de boîte'),
+    @('MailboxSettings.ReadWrite', 'lire et modifier les paramètres de boîte'),
+    @('Calendars.Read', 'lire les calendriers'),
+    @('Calendars.ReadWrite', 'lire et modifier les calendriers'),
+    @('Contacts.Read', 'lire les contacts'),
+    @('Contacts.ReadWrite', 'lire et modifier les contacts'),
+    @('EWS.AccessAsApp', 'accès EWS en tant qu''application'),
+    @('SMTP.SendAsApp', 'envoi SMTP en tant qu''application'),
+    @('Mail Full Access', 'lire, modifier et envoyer des messages'),
+    @('Exchange Full Access', 'messagerie, calendriers, contacts et paramètres')
+) | ForEach-Object { [pscustomobject]@{ Role = "Application $($_[0])"; Short = $_[0]; Label = "$($_[0]) — $($_[1])" } }
 #endregion
 
 #region ---------- Utilitaires d'affichage ----------
@@ -1734,6 +2619,8 @@ function Complete-Job {
 $App.Timer = New-Object System.Windows.Threading.DispatcherTimer
 $App.Timer.Interval = [TimeSpan]::FromMilliseconds(100)
 $App.Timer.Add_Tick({
+        if ($App.Graph.Process) { Receive-Graph }
+        if ($App.Entra.InstallProcess) { Receive-EntraInstall }
         $job = $App.Current
         if (-not $job) { return }
         Receive-JobStreams $job
@@ -1863,13 +2750,19 @@ function Update-Header {
 }
 
 function Reset-Session {
+    Stop-GraphSession -Silent
+    if ($App.Entra.InstallProcess) { try { $App.Entra.InstallProcess.Kill() } catch { } }
+    $App.Entra = New-EntraState
+    $App.EntraChecks = @{}
     $App.Session = $null
     $App.Selected = $null
     $App.Policies = $null
     $App.Scope = $null
+    $App.RbacTarget = $null
     $App.Members = @()
     $App.FormOpen = $false
     $UI.PolicyList.ItemsSource = $null
+    Show-El $UI.RbacNotice $false
     Update-Header
     Set-View 'connect'
     Set-RightPane 'none'
@@ -1891,7 +2784,7 @@ function Set-RightPane([string]$Mode) {
     }
     else {
         $UI.NoSelTitle.Text = 'Aucune application encadrée pour le moment'
-        $UI.NoSelText.Text = "Créez une politique pour limiter les boîtes aux lettres auxquelles une application Entra peut accéder (bouton « Créer une politique » à gauche)."
+        $UI.NoSelText.Text = "Créez une configuration (rôle RBAC ou politique ACL) pour limiter les boîtes aux lettres auxquelles une application Entra peut accéder : bouton « Nouvelle configuration » à gauche."
     }
     Show-El $UI.NoSelection ($Mode -eq 'none')
     Show-El $UI.DetailView ($Mode -eq 'detail')
@@ -1903,6 +2796,8 @@ function Set-RightPane([string]$Mode) {
 function ConvertTo-PolicyItem($Policy) {
     $restrict = $Policy.AccessRight -eq 'RestrictAccess'
     [pscustomobject]@{
+        Kind             = 'ACL'
+        KindFg           = '#5A6573'
         Identity         = $Policy.Identity
         AppId            = $Policy.AppId
         Description      = $Policy.Description
@@ -1918,6 +2813,70 @@ function ConvertTo-PolicyItem($Policy) {
     }
 }
 
+function Get-GroupNameFromDn([string]$Dn) {
+    if ($Dn -match '^CN=((?:\\.|[^,])+)') { return ($Matches[1] -replace '\\(.)', '$1') }
+    $Dn
+}
+
+function New-RbacRoleRow($Role) {
+    $groupName = if (-not $Role.GroupId) { $null } elseif ($Role.ScopeKind -eq 'Group') { $Role.GroupId } else { Get-GroupNameFromDn $Role.GroupId }
+    $scopeText = switch ($Role.ScopeKind) {
+        'Custom' { if ($groupName) { "Groupe $groupName   ·   portée $($Role.ScopeName)" } else { "Portée $($Role.ScopeName) (filtre personnalisé)" } }
+        'Group' { "Groupe $groupName" }
+        'AU' { "Unité administrative $($Role.ScopeName)" }
+        default { "Toute l'organisation : aucune restriction" }
+    }
+    [pscustomobject]@{
+        Name      = $Role.Name
+        Role      = $Role.Role
+        ShortRole = $Role.Role -replace '^Application ', ''
+        ScopeKind = $Role.ScopeKind
+        ScopeName = $Role.ScopeName
+        GroupId   = $Role.GroupId
+        GroupName = $groupName
+        ScopeText = $scopeText
+        ScopeFg   = if ($Role.ScopeKind -eq 'Org') { '#B42318' } else { '#5A6573' }
+        ScopeTip  = if ($Role.ScopeFilter) { "Filtre de la portée : $($Role.ScopeFilter)" } else { $scopeText }
+    }
+}
+
+function ConvertTo-RbacItem($Principal) {
+    $roles = @(@($Principal.Roles) | Where-Object { $_ } | ForEach-Object { New-RbacRoleRow $_ } | Sort-Object ShortRole)
+    $orgWide = @($roles | Where-Object { $_.ScopeKind -eq 'Org' }).Count
+    $groups = @($roles | Where-Object { $_.GroupName } | ForEach-Object { $_.GroupName } | Select-Object -Unique)
+    $title = if ($Principal.DisplayName) { $Principal.DisplayName } else { $Principal.AppId }
+    $warn = -not $roles.Count -or $orgWide
+    [pscustomobject]@{
+        Kind             = 'RBAC'
+        KindFg           = '#0E6B6B'
+        Identity         = 'rbac:' + $(if ($Principal.ObjectId) { $Principal.ObjectId } else { $Principal.AppId })
+        SpIdentity       = $Principal.Identity
+        ObjectId         = $Principal.ObjectId
+        AppId            = $Principal.AppId
+        Description      = $Principal.DisplayName
+        AccessRight      = ''
+        Roles            = $roles
+        ScopeName        = if ($groups.Count) { $groups -join ', ' } elseif ($roles.Count) { $roles[0].ScopeText } else { '' }
+        ScopeIdentity    = $null
+        ScopeIdentityRaw = $null
+        Title            = $title
+        AccessLabel      = if ($roles.Count -eq 1) { $roles[0].ShortRole } elseif ($roles.Count) { "$($roles.Count) rôles" } else { 'Aucun rôle' }
+        BadgeBg          = if ($warn) { '#FFF3D6' } else { '#E6EAEE' }
+        BadgeFg          = if ($warn) { '#8A5300' } else { '#1F2A37' }
+        WarnText         = if ($orgWide) { "⚠ Rôle sur toute l'organisation" } elseif (-not $roles.Count) { '⚠ Aucun rôle attribué' } else { '' }
+    }
+}
+
+# Autres configurations qui utilisent le même groupe (une migration ACL → RBAC réutilise le groupe).
+function Get-GroupUsers([string]$GroupName, [string]$ExceptIdentity) {
+    if (-not $GroupName) { return @() }
+    @($App.Policies | Where-Object {
+            $_.Identity -ne $ExceptIdentity -and (
+                ($_.Kind -eq 'ACL' -and $_.ScopeName -eq $GroupName) -or
+                ($_.Kind -eq 'RBAC' -and @($_.Roles | Where-Object { $_.GroupName -eq $GroupName }).Count))
+        } | ForEach-Object { "$($_.Title) ($($_.Kind))" })
+}
+
 function Update-PolicyList {
     param([string]$SelectIdentity, [hashtable]$SelectMatch)
     Show-El $UI.PolicySkeleton $true
@@ -1925,17 +2884,24 @@ function Update-PolicyList {
     Show-El $UI.PolicyEmpty $false
     Show-El $UI.PolicyError $false
     $UI.PolicyCount.Text = ''
-    Invoke-Backend -Name 'Get-AclPolicies' -Busy "Chargement des politiques d'accès…" -Context @{ Select = $SelectIdentity; Match = $SelectMatch } -OnDone {
+    Invoke-Backend -Name 'Get-AclInventory' -Busy "Chargement des politiques ACL et des rôles RBAC…" -Context @{ Select = $SelectIdentity; Match = $SelectMatch } -OnDone {
         param($r, $ctx)
         Show-El $UI.PolicySkeleton $false
         if (-not $r.Ok) {
             $UI.PolicyErrorText.Text = $r.Error
             Show-El $UI.PolicyError $true
+            Show-El $UI.RbacNotice $false
             if (-not $App.FormOpen -and -not $App.Selected) { Set-RightPane 'blank' }
             return
         }
-        $items = @(@($r.Data) | Where-Object { $_ } | ForEach-Object { ConvertTo-PolicyItem $_ } | Sort-Object Title)
+        $acl = @(@($r.Data.Policies) | Where-Object { $_ } | ForEach-Object { ConvertTo-PolicyItem $_ })
+        $rbac = @(@($r.Data.Rbac) | Where-Object { $_ } | ForEach-Object { ConvertTo-RbacItem $_ })
+        $items = @(@($acl) + @($rbac) | Sort-Object Title)
         $App.Policies = $items
+        if ($r.Data.RbacError) {
+            $UI.RbacNoticeText.Text = "Rôles RBAC non chargés : $($r.Data.RbacError) Les politiques ACL sont affichées normalement."
+        }
+        Show-El $UI.RbacNotice ([bool]$r.Data.RbacError)
         $UI.PolicyCount.Text = "$($items.Count)"
         Show-El $UI.NewPolicyBtn ($items.Count -gt 0)
         if (-not $items.Count) {
@@ -1947,7 +2913,8 @@ function Update-PolicyList {
         Show-El $UI.PolicyList $true
         $UI.PolicyList.ItemsSource = [object[]]$items
         $target = $null
-        if ($ctx.Match) { $target = $items | Where-Object { $_.AppId -eq $ctx.Match.AppId -and $_.ScopeName -eq $ctx.Match.ScopeName } | Select-Object -First 1 }
+        if ($ctx.Match -and $ctx.Match.Kind -eq 'RBAC') { $target = $items | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $ctx.Match.AppId } | Select-Object -First 1 }
+        elseif ($ctx.Match) { $target = $items | Where-Object { $_.Kind -eq 'ACL' -and $_.AppId -eq $ctx.Match.AppId -and $_.ScopeName -eq $ctx.Match.ScopeName } | Select-Object -First 1 }
         if (-not $target -and $ctx.Select) { $target = $items | Where-Object { $_.Identity -eq $ctx.Select } | Select-Object -First 1 }
         if (-not $target -and -not $App.FormOpen) { $target = $items[0] }
         if ($target) { $UI.PolicyList.SelectedItem = $target }
@@ -1958,16 +2925,42 @@ function Update-PolicyList {
 function Show-Policy($Policy) {
     $App.Selected = $Policy
     $App.Scope = $null
+    $App.RbacTarget = $null
     $App.Members = @()
     $App.FormOpen = $false
     Set-RightPane 'detail'
-    $restrict = $Policy.AccessRight -eq 'RestrictAccess'
+    $isRbac = $Policy.Kind -eq 'RBAC'
     $UI.DetailTitle.Text = $Policy.Title
     $UI.DetailAppId.Text = $Policy.AppId
+    $UI.DetailObjectId.Text = if ($isRbac) { $Policy.ObjectId } else { '' }
+    Show-El $UI.DetailObjectIdLabel $isRbac
+    Show-El $UI.DetailObjectId $isRbac
+    Show-El $UI.RbacPanel $isRbac
+    Show-El $UI.AddPanel $false
+    $UI.MemberFilter.Text = ''
+    $UI.AdhocBox.Text = ''
+    Show-El $UI.AdhocPill $false
+    $UI.AdhocNote.Text = ''
+    if ($isRbac) { Show-RbacDetail $Policy } else { Show-AclDetail $Policy }
+    Update-DetailNote
+    # Session Graph déjà ouverte : le contrôle des permissions Entra ne demande pas de connexion, on le lance.
+    if ($isRbac -and $App.Graph.State -eq 'Ready' -and -not (Get-EntraCheck $Policy)) { Start-EntraCheck $Policy }
+    $UI.DetailView.ScrollToTop()
+    Update-MemberList
+}
+
+function Show-AclDetail($Policy) {
+    $restrict = $Policy.AccessRight -eq 'RestrictAccess'
     $UI.DetailGroup.Text = "$($Policy.ScopeName)   ·   chargement…"
     $UI.AccessBadgeText.Text = $Policy.AccessRight
     $UI.AccessBadge.Background = Get-Brush $Policy.BadgeBg
     $UI.AccessBadgeText.Foreground = Get-Brush $Policy.BadgeFg
+    $UI.DeletePolicyBtn.Content = 'Supprimer la politique…'
+    $hasRbac = @($App.Policies | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $Policy.AppId }).Count -gt 0
+    Show-El $UI.MigrateBtn ($restrict -and -not $hasRbac)
+    Show-El $UI.RbacScopeLabel $false
+    Show-El $UI.RbacScopePicker $false
+    $UI.DelayNote.Text = "Après une modification, comptez jusqu'à 1 heure avant qu'elle s'applique aux appels Microsoft Graph, même si le test indique déjà le bon résultat."
     if ($restrict) {
         $UI.AccessSentence.Text = "L'application n'accède qu'aux boîtes membres du groupe ci-dessous."
         $UI.MembersHeading.Text = "Boîtes accessibles à l'application"
@@ -1978,21 +2971,395 @@ function Show-Policy($Policy) {
         $UI.MembersHeading.Text = "Boîtes exclues (inaccessibles à l'application)"
         $UI.AddSubtitle.Text = "Les boîtes cochées seront exclues : l'application n'y aura plus accès."
     }
-    Show-El $UI.AddPanel $false
-    $UI.MemberFilter.Text = ''
-    $UI.AdhocBox.Text = ''
-    Show-El $UI.AdhocPill $false
-    $UI.AdhocNote.Text = ''
-    Update-MemberList
+}
+
+function Show-RbacDetail($Policy) {
+    $roles = @($Policy.Roles)
+    $UI.AccessBadgeText.Text = 'RBAC for Applications'
+    $UI.AccessBadge.Background = Get-Brush '#E6EAEE'
+    $UI.AccessBadgeText.Foreground = Get-Brush '#1F2A37'
+    $UI.AccessSentence.Text = "Les rôles Exchange ci-dessous donnent accès aux boîtes de leur portée, et à elles seules."
+    $UI.DeletePolicyBtn.Content = 'Supprimer la configuration RBAC…'
+    Show-El $UI.MigrateBtn $false
+    $UI.DelayNote.Text = "Les droits RBAC sont mis en cache : comptez de 30 minutes à 2 heures avant qu'une modification s'applique aux appels Graph et EWS. Le test, lui, lit la configuration à jour."
+    $UI.MembersHeading.Text = "Boîtes accessibles à l'application"
+    $UI.AddSubtitle.Text = "Les boîtes cochées entreront dans la portée des rôles de l'application."
+    $UI.RbacRoles.ItemsSource = [object[]]$roles
+    Show-El $UI.RbacRoles ($roles.Count -gt 0)
+    Show-El $UI.RbacRolesEmpty ($roles.Count -eq 0)
+    $UI.RbacRoleCount.Text = if ($roles.Count) { "$($roles.Count)" } else { '' }
+
+    # Une ligne par groupe de portée : c'est la liste des boîtes que l'on peut gérer.
+    $targets = @($roles | Where-Object { $_.GroupId } | Group-Object GroupId | ForEach-Object {
+            $first = $_.Group[0]
+            $names = @($_.Group | ForEach-Object { $_.ShortRole }) -join ', '
+            [pscustomobject]@{ GroupId = $first.GroupId; GroupName = $first.GroupName; ScopeKind = $first.ScopeKind; ScopeName = $first.ScopeName; Label = "$($first.GroupName)   ·   $names" }
+        })
+    $App.RbacTarget = if ($targets.Count) { $targets[0] } else { $null }
+    $App.PickerSuppress = $true
+    $UI.RbacScopePicker.ItemsSource = [object[]]$targets
+    if ($targets.Count) { $UI.RbacScopePicker.SelectedIndex = 0 }
+    $App.PickerSuppress = $false
+    Show-El $UI.RbacScopeLabel ($targets.Count -gt 1)
+    Show-El $UI.RbacScopePicker ($targets.Count -gt 1)
+    $UI.DetailGroup.Text = if ($App.RbacTarget) { "$($App.RbacTarget.GroupName)   ·   chargement…" } else { '—' }
+    Update-RbacAddRow
+}
+
+function Add-NoteRun([string]$Text, [bool]$Bold = $false) {
+    $run = New-Object System.Windows.Documents.Run $Text
+    if ($Bold) { $run.FontWeight = [System.Windows.FontWeights]::SemiBold }
+    $UI.DetailNoteText.Inlines.Add($run)
+}
+
+# Encadré du détail : permissions accordées dans Entra ID (RBAC s'y ajoute), et état d'une migration ACL → RBAC.
+function Set-NoteTone([string]$Tone) {
+    $colors = switch ($Tone) {
+        'ok' { @('#E7F4EC', '#14532D') }
+        'danger' { @('#FDECEA', '#7A1A12') }
+        default { @('#FFF3D6', '#3D2A00') }
+    }
+    $UI.DetailNoteBox.Background = Get-Brush $colors[0]
+    $UI.DetailNoteText.Foreground = Get-Brush $colors[1]
+}
+
+function Add-NoteBreak { $UI.DetailNoteText.Inlines.Add((New-Object System.Windows.Documents.LineBreak)) }
+
+function Set-NoteButton([string]$Action, [string]$Text, [bool]$Enabled = $true) {
+    $UI.EntraCheckBtn.Tag = $Action
+    Show-El $UI.EntraCheckBtn ([bool]$Action)
+    if ($Action) {
+        $UI.EntraCheckBtn.Content = $Text
+        $UI.EntraCheckBtn.IsEnabled = $Enabled
+    }
+    $UI.EntraCheckBtn.ToolTip = if ($Action -eq 'check') {
+        "Lit dans Entra ID les permissions « Application » accordées à l'application (Microsoft Graph, lecture seule, Application.Read.All). Une fenêtre de connexion Microsoft peut s'ouvrir la première fois."
+    }
+}
+
+function Get-EntraCheck($Policy) {
+    if ($Policy.Kind -ne 'RBAC' -or -not $Policy.ObjectId) { return $null }
+    $App.EntraChecks[$Policy.ObjectId.ToLowerInvariant()]
+}
+
+function Format-PermissionList($Permissions) {
+    $groups = @($Permissions | Group-Object Resource | ForEach-Object { "$(@($_.Group | ForEach-Object { $_.Value }) -join ', ') ($($_.Name))" })
+    $groups -join ' ; '
+}
+
+function Write-RbacEntraNote($Policy, $Acl) {
+    $check = Get-EntraCheck $Policy
+    $graphConnecting = $App.Graph.State -eq 'Connecting'
+    $tenant = if ($App.Session.Tenant) { "du tenant $($App.Session.Tenant)" } else { 'du tenant' }
+    $result = if ($check) { $check.Result }
+    $aclTitle = if ($Acl) { $Acl.Title }
+    # Résultat : 'ok' (rien dans Entra), 'limited' (permissions limitées par une ACL), 'open' ou 'bad-id'.
+    $outcome = $null
+
+    if ($check -and $check.State -eq 'Checking') {
+        Set-NoteTone 'warn'
+        Add-NoteRun 'Vérification dans Entra ID… ' $true
+        if ($graphConnecting) {
+            Add-NoteRun "Une fenêtre de connexion Microsoft peut s'ouvrir : connectez-vous avec un compte $tenant (lecture seule)."
+            if ($App.Graph.SlowHint) { Add-NoteRun " Si elle n'apparaît pas, elle est sans doute derrière une autre fenêtre : cherchez-la dans la barre des tâches." }
+            Set-NoteButton 'cancel' 'Annuler'
+        }
+        else {
+            Add-NoteRun "Lecture des permissions accordées à l'application."
+            Set-NoteButton $null $null
+        }
+    }
+    elseif ($check -and $check.State -eq 'Done' -and -not $result.Found) {
+        $outcome = 'bad-id'
+        Set-NoteTone 'danger'
+        Add-NoteRun "ID d'objet introuvable dans Entra ID. " $true
+        if ($result.IsApplicationObject) {
+            Add-NoteRun "$($Policy.ObjectId) est l'ID d'objet de l'inscription d'application « $($result.DisplayName) », pas celui de l'application d'entreprise. Exchange a enregistré l'application avec cet ID : les rôles ci-dessous ne s'appliquent pas à ses appels. Supprimez cette configuration RBAC, puis recréez-la en choisissant l'application dans la liste Entra."
+        }
+        else {
+            Add-NoteRun "Aucune application d'entreprise n'a l'ID d'objet $($Policy.ObjectId) dans ce tenant : les rôles ci-dessous ne s'appliquent à aucune application. Vérifiez l'ID dans Entra ID › Applications d'entreprise, puis recréez la configuration."
+        }
+        Set-NoteButton 'check' 'Revérifier'
+    }
+    elseif ($check -and $check.State -eq 'Done' -and $result.AppId -and $result.AppId -ne $Policy.AppId) {
+        $outcome = 'bad-id'
+        Set-NoteTone 'danger'
+        Add-NoteRun "ID d'objet d'une autre application. " $true
+        Add-NoteRun "Dans Entra ID, $($Policy.ObjectId) est l'application d'entreprise « $($result.DisplayName) » (ID d'application $($result.AppId)), pas celle enregistrée dans Exchange ($($Policy.AppId)). Recréez la configuration en choisissant l'application dans la liste Entra."
+        Set-NoteButton 'check' 'Revérifier'
+    }
+    elseif ($check -and $check.State -eq 'Done') {
+        $mailbox = @($result.Permissions | Where-Object { $_.Mailbox })
+        $others = @($result.Permissions | Where-Object { -not $_.Mailbox })
+        $at = $check.At.ToString('HH:mm')
+        if (-not $mailbox.Count) {
+            $outcome = 'ok'
+            Set-NoteTone 'ok'
+            Add-NoteRun 'Aucune permission de messagerie dans Entra ID. ' $true
+            $extra = if ($others.Count) { ' ' + (Get-Plural $others.Count 'autre permission « Application » est accordée, sans accès aux boîtes' 'autres permissions « Application » sont accordées, sans accès aux boîtes') + ' : ' + (Format-PermissionList $others) + '.' } else { '' }
+            Add-NoteRun "Seuls les rôles RBAC ci-dessous donnent accès aux boîtes (vérifié à $at).$extra Après une révocation, les jetons déjà émis restent valables jusqu'à une heure."
+        }
+        else {
+            $list = Format-PermissionList $mailbox
+            if ($Acl -and $Acl.AccessRight -eq 'RestrictAccess') {
+                $outcome = 'limited'
+                Set-NoteTone 'warn'
+                Add-NoteRun 'Permissions Entra encore actives. ' $true
+                Add-NoteRun "Accordées avec consentement administrateur : $list. La politique ACL « $aclTitle » les limite aux boîtes de son groupe. Révoquez-les dans Entra ID avant de supprimer cette politique (vérifié à $at)."
+            }
+            else {
+                $outcome = 'open'
+                Set-NoteTone 'danger'
+                if ($Acl) {
+                    Add-NoteRun "L'application accède encore à presque toutes les boîtes. " $true
+                    Add-NoteRun "Permissions accordées avec consentement administrateur dans Entra ID : $list. La politique ACL « $aclTitle » n'en exclut que les boîtes de son groupe. "
+                }
+                else {
+                    Add-NoteRun "L'application accède encore à toutes les boîtes du tenant. " $true
+                    Add-NoteRun "Permissions accordées avec consentement administrateur dans Entra ID : $list. Elles s'ajoutent aux rôles RBAC. "
+                }
+                Add-NoteRun "Révoquez le consentement administrateur de ces permissions (Entra ID › Inscriptions d'applications › votre application › Autorisations de l'API), puis revérifiez (vérifié à $at)."
+            }
+        }
+        Set-NoteButton 'check' 'Revérifier'
+    }
+    elseif ($check -and $check.State -eq 'Error' -and $result.Kind -eq 'ModuleMissing') {
+        Set-NoteTone 'warn'
+        Add-NoteRun 'Vérification impossible. ' $true
+        Add-NoteRun "Le module PowerShell Microsoft.Graph.Authentication n'est pas installé. Il sera installé pour votre compte Windows uniquement (Install-Module -Scope CurrentUser)."
+        if ($App.Entra.State -eq 'Installing') { Set-NoteButton 'install' 'Installation du module…' $false }
+        elseif ($App.Entra.InstallError) {
+            Add-NoteBreak
+            Add-NoteRun $App.Entra.InstallError
+            Set-NoteButton 'install' "Réessayer l'installation"
+        }
+        else { Set-NoteButton 'install' 'Installer le module' }
+    }
+    elseif ($check -and $check.State -eq 'Error' -and $result.Kind -ne 'Cancelled') {
+        Set-NoteTone 'warn'
+        Add-NoteRun 'Vérification impossible. ' $true
+        Add-NoteRun "$($result.Error)"
+        Set-NoteButton 'check' 'Réessayer'
+    }
+    else {
+        Set-NoteTone 'warn'
+        if ($check) { Add-NoteRun 'Vérification annulée. ' }
+        Add-NoteRun 'À vérifier dans Entra ID. ' $true
+        Add-NoteRun "Les rôles RBAC s'ajoutent aux permissions Entra : tant que l'application garde une permission de messagerie « Application » (Mail.*, Calendars.*, full_access_as_app…) avec consentement administrateur, elle accède à toutes les boîtes. Le test ci-dessous ne vérifie que RBAC."
+        Set-NoteButton 'check' 'Vérifier dans Entra ID'
+    }
+
+    if ($Acl -and $outcome -ne 'limited') {
+        Add-NoteBreak
+        Add-NoteRun 'Migration en cours. ' $true
+        if ($outcome -eq 'ok') { Add-NoteRun "La politique ACL « $aclTitle » ne limite plus rien : vous pouvez la supprimer." }
+        else { Add-NoteRun "La politique ACL « $aclTitle » existe encore ; elle ne limite que les permissions Entra. Supprimez-la une fois ces permissions révoquées." }
+    }
+}
+
+function Update-DetailNote {
+    $policy = $App.Selected
+    $UI.DetailNoteText.Inlines.Clear()
+    Set-NoteButton $null $null
+    $show = $false
+    $acl = $null
+    if ($policy.Kind -eq 'RBAC') {
+        $acl = @($App.Policies | Where-Object { $_.Kind -eq 'ACL' -and $_.AppId -eq $policy.AppId }) | Select-Object -First 1
+        Write-RbacEntraNote $policy $acl
+        $show = $true
+    }
+    elseif ($policy.Kind -eq 'ACL') {
+        $rbac = @($App.Policies | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $policy.AppId }) | Select-Object -First 1
+        if ($rbac) {
+            Set-NoteTone 'warn'
+            $check = Get-EntraCheck $rbac
+            $clean = $check -and $check.State -eq 'Done' -and $check.Result.Found -and -not @($check.Result.Permissions | Where-Object { $_.Mailbox }).Count
+            if ($clean) { Set-NoteTone 'ok' }
+            Add-NoteRun 'Migration en cours. ' $true
+            if ($clean) {
+                Add-NoteRun "Cette application a aussi une configuration RBAC (« $($rbac.Title) »), et elle n'a plus de permission de messagerie dans Entra ID (vérifié à $($check.At.ToString('HH:mm'))) : cette politique ne limite plus rien, vous pouvez la supprimer."
+            }
+            else {
+                Add-NoteRun "Cette application a aussi une configuration RBAC (« $($rbac.Title) »). Cette politique ne restreint que les permissions accordées dans Entra, pas les rôles RBAC. Étapes restantes : retirer la permission Mail.* « Application » dans Entra, puis supprimer cette politique."
+            }
+            $show = $true
+        }
+    }
+    Show-El $UI.DetailNoteBox $show
+    # Hauteur minimale du détail : la liste des boîtes garde au moins quelques lignes visibles.
+    $UI.DetailBody.MinHeight = if ($policy.Kind -eq 'RBAC') { 760 + 40 * [int][bool]$acl } elseif ($show) { 620 } else { 560 }
+}
+
+function Start-EntraCheck($Policy) {
+    if ($Policy.Kind -ne 'RBAC' -or -not $Policy.ObjectId) { return }
+    $key = $Policy.ObjectId.ToLowerInvariant()
+    $current = $App.EntraChecks[$key]
+    if ($current -and $current.State -eq 'Checking') { return }
+    $entry = @{ State = 'Checking'; Result = $null; At = $null; RequestId = $null; Title = $Policy.Title }
+    $App.EntraChecks[$key] = $entry
+    Update-DetailNote
+    $entry.RequestId = Invoke-Graph -Action 'Permissions' -Arguments @{ ObjectId = $Policy.ObjectId } -Context @{ Key = $key } `
+        -OnDone { param($r, $c) Complete-EntraCheck $r $c } `
+        -Command "Invoke-MgGraphRequest -Method GET -Uri `"v1.0/servicePrincipals/$($Policy.ObjectId)/appRoleAssignments`""
+    if ($App.Selected -eq $Policy) { Update-DetailNote }
+}
+
+function Complete-EntraCheck($Result, $Context) {
+    $entry = $App.EntraChecks[$Context.Key]
+    if (-not $entry) { return }
+    $entry.RequestId = $null
+    $entry.Result = $Result
+    $entry.At = Get-Date
+    $entry.State = if ($Result.Ok) { 'Done' } else { 'Error' }
+    if (-not $Result.Ok -and $Result.Kind -eq 'ModuleMissing' -and $App.Entra.State -ne 'Loaded') { $App.Entra.State = 'ModuleMissing' }
+    if ($Result.Ok) {
+        if (-not $Result.Found) { Write-Log "⚠ « $($entry.Title) » : ID d'objet introuvable parmi les applications d'entreprise d'Entra ID." 'warn' }
+        else {
+            $mailbox = @($Result.Permissions | Where-Object { $_.Mailbox })
+            if ($mailbox.Count) { Write-Log "⚠ « $($entry.Title) » : permissions de messagerie encore accordées dans Entra ID : $(Format-PermissionList $mailbox)." 'warn' }
+            else { Write-Log "✓ « $($entry.Title) » : aucune permission de messagerie accordée dans Entra ID." }
+        }
+    }
+    $selected = $App.Selected
+    if ($selected.ObjectId -and $selected.ObjectId.ToLowerInvariant() -eq $Context.Key) { Update-DetailNote }
+}
+
+function Stop-EntraCheck($Policy) {
+    $key = $Policy.ObjectId.ToLowerInvariant()
+    $entry = $App.EntraChecks[$key]
+    if (-not $entry) { return }
+    $App.EntraChecks.Remove($key)
+    Write-Log 'Vérification des permissions Entra annulée.'
+    Stop-GraphRequest $entry.RequestId
+    Update-DetailNote
+}
+
+function Get-RbacAddScope {
+    $target = $App.RbacTarget
+    if ($target) { return [pscustomobject]@{ Kind = $target.ScopeKind; Name = $target.ScopeName } }
+    $role = @($App.Selected.Roles | Where-Object { $_.ScopeKind -ne 'Org' -and $_.ScopeName }) | Select-Object -First 1
+    if ($role) { [pscustomobject]@{ Kind = $role.ScopeKind; Name = $role.ScopeName } }
+}
+
+function Update-RbacAddRow {
+    $scope = Get-RbacAddScope
+    Show-El $UI.RbacAddRow ([bool]$scope)
+    if (-not $scope) { return }
+    $taken = @($App.Selected.Roles | Where-Object { $_.ScopeName -eq $scope.Name } | ForEach-Object { $_.Role })
+    $UI.RbacRoleCombo.ItemsSource = [object[]]@($RbacRoleCatalog | Where-Object { $taken -notcontains $_.Role })
+    $UI.RbacRoleCombo.SelectedIndex = -1
+    $UI.RbacAddRoleNote.Text = "sur la portée $($scope.Name)"
+    $UI.RbacAddRoleNote.ToolTip = $UI.RbacAddRoleNote.Text
+    Update-RbacAddButton
+}
+
+function Update-RbacAddButton {
+    $chosen = [bool]$UI.RbacRoleCombo.SelectedItem
+    $UI.RbacAddRoleBtn.IsEnabled = $chosen
+    $UI.RbacAddRoleBtn.ToolTip = if ($chosen) { $null } else { 'Choisissez un rôle dans la liste.' }
+}
+
+function Start-AddRbacRole {
+    $choice = $UI.RbacRoleCombo.SelectedItem
+    $scope = Get-RbacAddScope
+    $item = $App.Selected
+    if (-not $choice -or -not $scope -or -not $item) { return }
+    $UI.RbacAddRoleBtn.IsEnabled = $false
+    $UI.RbacAddRoleBtn.Content = 'Ajout…'
+    Invoke-Backend -Name 'Add-RbacRole' -Arguments @{ App = $item.ObjectId; Role = $choice.Role; ScopeKind = $scope.Kind; ScopeName = $scope.Name } `
+        -Context @{ Identity = $item.Identity; Short = $choice.Short; Scope = $scope.Name } -Busy "Attribution du rôle $($choice.Short)…" -OnDone {
+        param($r, $ctx)
+        $UI.RbacAddRoleBtn.Content = 'Ajouter'
+        if (-not $r.Ok) {
+            Set-Status "Le rôle $($ctx.Short) n'a pas été attribué : $($r.Error)" 'error'
+            Update-RbacAddButton
+            return
+        }
+        Set-Status "Rôle $($ctx.Short) attribué sur la portée $($ctx.Scope). Effet sur Graph et EWS sous 30 min à 2 h." 'success'
+        Update-PolicyList -SelectIdentity $ctx.Identity
+    }
+}
+
+function Start-RemoveRbacRole($Role) {
+    $item = $App.Selected
+    if (-not $Role -or -not $item) { return }
+    $others = @($item.Roles).Count - 1
+    $body = "L'application perdra la permission $($Role.ShortRole) sur les boîtes de cette portée (effet sous 30 min à 2 h)."
+    $body += if ($others -gt 0) { " Ses $others autre(s) rôle(s) ne changent pas." } else { " C'était son seul rôle : RBAC ne lui donnera plus accès à aucune boîte." }
+    $body += " Le groupe et la portée de gestion sont conservés."
+    Show-Confirm -Title "Retirer le rôle $($Role.ShortRole) à « $($item.Title) » ?" -Body $body -Items @($Role.ScopeText) -OkText 'Retirer le rôle' `
+        -Context @{ Name = $Role.Name; Short = $Role.ShortRole; Identity = $item.Identity; Title = $item.Title } -OnConfirm {
+        param($ctx)
+        Invoke-Backend -Name 'Remove-RbacRole' -Arguments @{ Name = $ctx.Name } -Context $ctx -Busy "Retrait du rôle $($ctx.Short)…" -OnDone {
+            param($r, $ctx)
+            if (-not $r.Ok) { Set-Status "Le rôle n'a pas été retiré : $($r.Error)" 'error'; return }
+            Set-Status "Rôle $($ctx.Short) retiré à « $($ctx.Title) »." 'success'
+            Update-PolicyList -SelectIdentity $ctx.Identity
+        }
+    }
+}
+
+function Start-DeleteRbac {
+    $item = $App.Selected
+    if (-not $item) { return }
+    $roles = @($item.Roles)
+    $body = "Les rôles ci-dessous et l'enregistrement de l'application dans Exchange (New-ServicePrincipal) seront supprimés ; effet sous 30 min à 2 h. " +
+    "Si sa permission Mail.* a été retirée dans Entra, l'application n'aura plus accès à aucune boîte ; sinon, elle garde l'accès donné par Entra. " +
+    "Le groupe et les portées de gestion sont conservés."
+    $items = if ($roles.Count) { @($roles | ForEach-Object { "$($_.ShortRole)   ·   $($_.ScopeText)" }) } else { @('(aucun rôle)') }
+    Show-Confirm -Title "Supprimer la configuration RBAC de « $($item.Title) » ?" -Body $body -Items $items -TypeToConfirm 'SUPPRIMER' `
+        -OkText 'Supprimer la configuration' -Context $item -OnConfirm {
+        param($ctx)
+        $names = [string[]]@($ctx.Roles | ForEach-Object { $_.Name })
+        Invoke-Backend -Name 'Remove-RbacApp' -Arguments @{ Identity = $ctx.SpIdentity; Assignments = $names } -Context $ctx -Busy 'Suppression de la configuration RBAC…' -OnDone {
+            param($r, $ctx)
+            if (-not $r.Ok) {
+                Set-Status "La configuration RBAC n'a pas été entièrement supprimée : $($r.Error)" 'error'
+                Update-PolicyList -SelectIdentity $ctx.Identity
+                return
+            }
+            $App.Selected = $null
+            Set-RightPane 'none'
+            Set-Status "Configuration RBAC de « $($ctx.Title) » supprimée. Le groupe et les portées sont conservés." 'success'
+            Update-PolicyList
+        }
+    }
+}
+
+function Start-MigrateToRbac {
+    $policy = $App.Selected
+    if (-not $policy -or $policy.Kind -ne 'ACL') { return }
+    $group = if ($App.Scope) { $App.Scope.PrimarySmtpAddress } else { $policy.ScopeName }
+    Open-PolicyForm -Prefill @{ AppId = $policy.AppId; Name = $policy.Description; Group = $group; GroupName = $policy.ScopeName; From = $policy.Title }
 }
 
 function Start-DeletePolicy {
     $policy = $App.Selected
     if (-not $policy) { return }
-    $others = @($App.Policies | Where-Object { $_.AppId -eq $policy.AppId -and $_.Identity -ne $policy.Identity })
+    if ($policy.Kind -eq 'RBAC') { Start-DeleteRbac; return }
+    $others = @($App.Policies | Where-Object { $_.Kind -eq 'ACL' -and $_.AppId -eq $policy.AppId -and $_.Identity -ne $policy.Identity })
+    $hasRbac = @($App.Policies | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $policy.AppId }).Count -gt 0
     if ($policy.AccessRight -eq 'RestrictAccess') {
         if ($others.Count) {
             $body = "L'application perdra l'accès aux boîtes de ce groupe, sauf celles couvertes par ses $($others.Count) autre(s) politique(s)."
+        }
+        elseif ($hasRbac) {
+            $rbac = @($App.Policies | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $policy.AppId }) | Select-Object -First 1
+            $check = Get-EntraCheck $rbac
+            $verdict = $null
+            if ($check -and $check.State -eq 'Done' -and $check.Result.Found) {
+                $mailbox = @($check.Result.Permissions | Where-Object { $_.Mailbox })
+                $verdict = if ($mailbox.Count) { 'open' } else { 'clean' }
+            }
+            if ($verdict -eq 'clean') {
+                $body = "Entra ID n'accorde plus aucune permission de messagerie à l'application (vérifié à $($check.At.ToString('HH:mm'))) : seuls ses rôles RBAC comptent. Supprimer la politique termine la migration."
+            }
+            elseif ($verdict -eq 'open') {
+                $body = "Attention : Entra ID accorde encore à l'application $(Format-PermissionList $mailbox) (vérifié à $($check.At.ToString('HH:mm'))). Sans cette politique, elle pourra de nouveau accéder à TOUTES les boîtes du tenant. Révoquez d'abord ces permissions, puis revérifiez dans la configuration RBAC."
+            }
+            else {
+                $body = "Si l'application a encore une permission Mail.* « Application » dans Entra, elle pourra de nouveau accéder à TOUTES les boîtes du tenant. Si cette permission a été retirée, seuls ses rôles RBAC comptent : supprimer la politique termine la migration. Le bouton « Vérifier dans Entra ID » de la configuration RBAC le contrôle."
+            }
         }
         else {
             $body = "Sans cette politique, l'application pourra de nouveau accéder à TOUTES les boîtes aux lettres du tenant, dans la limite de ses permissions Microsoft Graph."
@@ -2049,14 +3416,25 @@ function Update-MemberList {
     $policy = $App.Selected
     if (-not $policy) { return }
     $App.Scope = $null
+    if ($policy.Kind -eq 'RBAC') {
+        $target = $App.RbacTarget
+        if (-not $target) { Show-NoGroupScope; return }
+        $arguments = @{ ScopeIdentity = $target.GroupId; ScopeName = $target.GroupName }
+        $label = $target.GroupName
+    }
+    else {
+        $arguments = @{ ScopeIdentityRaw = $policy.ScopeIdentityRaw; ScopeIdentity = $policy.ScopeIdentity; ScopeName = $policy.ScopeName }
+        $label = $policy.ScopeName
+    }
     Set-MembersState 'loading'
-    $arguments = @{ ScopeIdentityRaw = $policy.ScopeIdentityRaw; ScopeIdentity = $policy.ScopeIdentity; ScopeName = $policy.ScopeName }
-    Invoke-Backend -Name 'Get-AclScope' -Arguments $arguments -Context $policy.Identity -Busy "Chargement des boîtes du groupe $($policy.ScopeName)…" -OnDone {
+    $context = @{ Identity = $policy.Identity; Label = $label; Target = $arguments.ScopeIdentity }
+    Invoke-Backend -Name 'Get-AclScope' -Arguments $arguments -Context $context -Busy "Chargement des boîtes du groupe $label…" -OnDone {
         param($r, $ctx)
-        if (-not $App.Selected -or $App.Selected.Identity -ne $ctx) { return }
+        if (-not $App.Selected -or $App.Selected.Identity -ne $ctx.Identity) { return }
+        if ($App.Selected.Kind -eq 'RBAC' -and (-not $App.RbacTarget -or $App.RbacTarget.GroupId -ne $ctx.Target)) { return }
         if (-not $r.Ok) {
             $UI.MembersErrorText.Text = $r.Error
-            $UI.DetailGroup.Text = $App.Selected.ScopeName
+            $UI.DetailGroup.Text = $ctx.Label
             Set-MembersState 'error'
             return
         }
@@ -2070,6 +3448,29 @@ function Update-MemberList {
             Open-AddPanel
         }
     }
+}
+
+# Portée RBAC qui n'est pas un simple groupe : pas de liste de boîtes à gérer ici.
+function Show-NoGroupScope {
+    Set-MembersState 'blank'
+    $roles = @($App.Selected.Roles)
+    if (-not $roles.Count) {
+        $UI.MembersEmptyTitle.Text = 'Aucun rôle attribué'
+        $UI.MembersEmptyText.Text = "Sans rôle, RBAC ne donne accès à aucune boîte. Pour attribuer un rôle limité à un groupe, utilisez « Nouvelle configuration… » avec le même ID d'application."
+    }
+    elseif (@($roles | Where-Object { $_.ScopeKind -ne 'Org' }).Count -eq 0) {
+        $UI.MembersEmptyTitle.Text = "Rôle sur toute l'organisation"
+        $UI.MembersEmptyText.Text = "Ce rôle donne accès à toutes les boîtes aux lettres du tenant : aucun groupe ne le limite. Retirez-le, puis attribuez un rôle limité à un groupe avec « Nouvelle configuration… »."
+    }
+    else {
+        $UI.MembersEmptyTitle.Text = 'Portée sans groupe'
+        $UI.MembersEmptyText.Text = "La portée de ce rôle est un filtre ou une unité administrative, pas un simple groupe : ses boîtes ne sont pas gérées ici. Vérifiez une boîte avec « Tester une autre boîte »."
+    }
+    $App.EmptyAction = $null
+    Show-El $UI.MembersGrid $false
+    Show-El $UI.MembersEmpty $true
+    Update-EmptyAction
+    Update-MemberButtons
 }
 
 function Show-Members {
@@ -2118,7 +3519,7 @@ function Show-Members {
 # Le bouton « Ajouter des boîtes… » de l'état vide ferait doublon quand le panneau d'ajout est déjà ouvert.
 function Update-EmptyAction {
     $panelOpen = $UI.AddPanel.Visibility -eq 'Visible'
-    Show-El $UI.MembersEmptyBtn (-not ($App.EmptyAction -eq 'add' -and $panelOpen))
+    Show-El $UI.MembersEmptyBtn ($App.EmptyAction -and -not ($App.EmptyAction -eq 'add' -and $panelOpen))
 }
 
 function Update-MemberButtons {
@@ -2130,7 +3531,8 @@ function Update-MemberButtons {
     $UI.RemoveBtn.ToolTip = if ($selected -gt 0) { 'Retirer les boîtes sélectionnées du groupe (touche Suppr)' } else { 'Sélectionnez une ou plusieurs boîtes dans la liste.' }
     $UI.TestBtn.IsEnabled = $ready -and $visible -gt 0
     $UI.TestBtn.Content = if ($selected -gt 0) { "Tester la sélection ($selected)" } else { "Tester l'accès" }
-    $UI.TestBtn.ToolTip = if ($selected -gt 0) { 'Tester les boîtes sélectionnées' } else { 'Tester toutes les boîtes affichées (Test-ApplicationAccessPolicy)' }
+    $command = if ($App.Selected.Kind -eq 'RBAC') { 'Test-ServicePrincipalAuthorization' } else { 'Test-ApplicationAccessPolicy' }
+    $UI.TestBtn.ToolTip = if ($selected -gt 0) { "Tester les boîtes sélectionnées ($command)" } else { "Tester toutes les boîtes affichées ($command)" }
     $UI.AddBtn.IsEnabled = $ready
 }
 
@@ -2140,7 +3542,12 @@ function Set-RowAccess($Row, $Result) {
     switch ($Result.State) {
         'Granted' { $Row.AccessState = 'Granted'; $Row.AccessLabel = 'Accordé'; $Row.AccessTip = "Testé à $time ($($Result.Raw))" }
         'Denied' { $Row.AccessState = 'Denied'; $Row.AccessLabel = 'Refusé'; $Row.AccessTip = "Testé à $time ($($Result.Raw))" }
-        'Unknown' { $Row.AccessState = 'Unknown'; $Row.AccessLabel = $Result.Raw; $Row.AccessTip = "Résultat non reconnu, testé à $time" }
+        'Partial' { $Row.AccessState = 'Partial'; $Row.AccessLabel = 'Partiel'; $Row.AccessTip = "Une partie des rôles seulement, testé à $time ($($Result.Raw))" }
+        'Unknown' {
+            $Row.AccessState = 'Unknown'
+            $Row.AccessLabel = if ("$($Result.Raw)".Length -le 14) { $Result.Raw } else { 'À vérifier' }
+            $Row.AccessTip = "Résultat non reconnu, testé à $time ($($Result.Raw))"
+        }
         default { $Row.AccessState = 'Error'; $Row.AccessLabel = 'Erreur'; $Row.AccessTip = $Result.Error }
     }
 }
@@ -2153,8 +3560,11 @@ function Start-AccessTest {
     $UI.MembersGrid.Items.Refresh()
     $UI.TestBtn.IsEnabled = $false
     $identities = [string[]]@($rows | ForEach-Object { $_.PrimarySmtpAddress })
-    $context = @{ Policy = $App.Selected.Identity; Rows = $rows; Restrict = ($App.Selected.AccessRight -eq 'RestrictAccess') }
-    Invoke-Backend -Name 'Test-AclAccess' -Arguments @{ AppId = $App.Selected.AppId; Identities = $identities } -Context $context `
+    $isRbac = $App.Selected.Kind -eq 'RBAC'
+    $context = @{ Policy = $App.Selected.Identity; Rows = $rows; Restrict = ($isRbac -or $App.Selected.AccessRight -eq 'RestrictAccess') }
+    $name, $arguments = if ($isRbac) { 'Test-RbacAccess', @{ Identity = $App.Selected.SpIdentity; Identities = $identities } }
+    else { 'Test-AclAccess', @{ AppId = $App.Selected.AppId; Identities = $identities } }
+    Invoke-Backend -Name $name -Arguments $arguments -Context $context `
         -Busy ("Test de l'accès pour " + (Get-Plural $identities.Count 'boîte' 'boîtes') + '…') -OnDone {
         param($r, $ctx)
         $byIdentity = @{}
@@ -2170,9 +3580,11 @@ function Start-AccessTest {
         $granted = @($ctx.Rows | Where-Object { $_.AccessState -eq 'Granted' }).Count
         $denied = @($ctx.Rows | Where-Object { $_.AccessState -eq 'Denied' }).Count
         $failed = @($ctx.Rows | Where-Object { $_.AccessState -in 'Error', 'Unknown' }).Count
+        $partial = @($ctx.Rows | Where-Object { $_.AccessState -eq 'Partial' }).Count
         $expected = if ($ctx.Restrict) { 'Granted' } else { 'Denied' }
-        $unexpected = @($ctx.Rows | Where-Object { $_.AccessState -in 'Granted', 'Denied' -and $_.AccessState -ne $expected }).Count
+        $unexpected = @($ctx.Rows | Where-Object { $_.AccessState -in 'Granted', 'Denied', 'Partial' -and $_.AccessState -ne $expected }).Count
         $text = "Test terminé : $granted accordé(s), $denied refusé(s)"
+        if ($partial) { $text += ", $partial partiel(s)" }
         if ($failed) { $text += ", $failed en erreur (survolez « Erreur » pour le détail)" }
         if ($unexpected) {
             Set-Status ($text + ". $unexpected résultat(s) inattendu(s) : une modification récente n'est peut-être pas encore appliquée.") 'warn'
@@ -2187,13 +3599,18 @@ function Start-RemoveMembers {
     if (-not $rows.Count -or -not $App.Scope) { return }
     $policy = $App.Selected
     $label = Get-Plural $rows.Count 'boîte' 'boîtes'
-    $body = if ($policy.AccessRight -eq 'RestrictAccess') {
+    $body = if ($policy.Kind -eq 'RBAC') {
+        "Ces boîtes sortiront de la portée des rôles RBAC de « $($policy.Title) » (effet sous 30 min à 2 h)."
+    }
+    elseif ($policy.AccessRight -eq 'RestrictAccess') {
         "L'application « $($policy.Title) » n'aura plus accès à ces boîtes aux lettres."
     }
     else {
         "Ces boîtes ne seront plus exclues : l'application « $($policy.Title) » pourra y accéder."
     }
     $body += ' Les boîtes elles-mêmes ne sont pas modifiées.'
+    $sharedWith = @(Get-GroupUsers $App.Scope.Name $policy.Identity)
+    if ($sharedWith.Count) { $body += " Ce groupe sert aussi à : $($sharedWith -join ', ')." }
     Show-Confirm -Title "Retirer $label du groupe $($App.Scope.Name) ?" -Body $body -Items @($rows | ForEach-Object { $_.PrimarySmtpAddress }) `
         -OkText "Retirer $label" -Context @{ Rows = $rows; Policy = $policy.Identity; Group = $App.Scope.PrimarySmtpAddress; GroupName = $App.Scope.Name } -OnConfirm {
         param($ctx)
@@ -2232,8 +3649,11 @@ function Start-AdhocTest {
     $UI.AdhocNote.Foreground = Get-Brush '#5A6573'
     $UI.AdhocNote.Text = 'Test en cours…'
     $UI.AdhocBtn.IsEnabled = $false
-    Invoke-Backend -Name 'Test-AclAccess' -Arguments @{ AppId = $App.Selected.AppId; Identities = [string[]]@($address) } `
-        -Context @{ Policy = $App.Selected.Identity; Address = $address } -Busy "Test de l'accès à $address…" -OnDone {
+    $isRbac = $App.Selected.Kind -eq 'RBAC'
+    $name, $arguments = if ($isRbac) { 'Test-RbacAccess', @{ Identity = $App.Selected.SpIdentity; Identities = [string[]]@($address) } }
+    else { 'Test-AclAccess', @{ AppId = $App.Selected.AppId; Identities = [string[]]@($address) } }
+    Invoke-Backend -Name $name -Arguments $arguments `
+        -Context @{ Policy = $App.Selected.Identity; Address = $address; Rbac = $isRbac } -Busy "Test de l'accès à $address…" -OnDone {
         param($r, $ctx)
         $UI.AdhocBtn.IsEnabled = $true
         if (-not $App.Selected -or $App.Selected.Identity -ne $ctx.Policy) { return }
@@ -2246,12 +3666,14 @@ function Start-AdhocTest {
             $UI.AdhocNote.Text = if ($x) { $x.Error } else { $r.Error }
         }
         else {
-            $granted = $x.State -eq 'Granted'
-            $UI.AdhocPill.Background = Get-Brush $(if ($granted) { '#E7F4EC' } elseif ($x.State -eq 'Denied') { '#FDECEA' } else { '#FFF3D6' })
-            $UI.AdhocPillText.Foreground = Get-Brush $(if ($granted) { '#1C7A3A' } elseif ($x.State -eq 'Denied') { '#B42318' } else { '#8A5300' })
-            $UI.AdhocPillText.Text = if ($granted) { 'Accordé' } elseif ($x.State -eq 'Denied') { 'Refusé' } else { $x.Raw }
+            $state = $x.State
+            $UI.AdhocPill.Background = Get-Brush $(switch ($state) { 'Granted' { '#E7F4EC' } 'Denied' { '#FDECEA' } default { '#FFF3D6' } })
+            $UI.AdhocPillText.Foreground = Get-Brush $(switch ($state) { 'Granted' { '#1C7A3A' } 'Denied' { '#B42318' } default { '#8A5300' } })
+            $UI.AdhocPillText.Text = switch ($state) { 'Granted' { 'Accordé' } 'Denied' { 'Refusé' } 'Partial' { 'Partiel' } default { $x.Raw } }
             $isMember = @($App.Members | Where-Object { $_.PrimarySmtpAddress -eq $ctx.Address }).Count -gt 0
-            $UI.AdhocNote.Text = if ($isMember) { "$($ctx.Address) est membre du groupe." } else { "Résultat pour $($ctx.Address)." }
+            $note = if ($isMember) { "$($ctx.Address) est membre du groupe." } else { "Résultat pour $($ctx.Address)." }
+            if ($ctx.Rbac -and $x.Raw) { $note += " Détail : $($x.Raw)." }
+            $UI.AdhocNote.Text = $note
         }
         Show-El $UI.AdhocPill $true
     }
@@ -2385,30 +3807,544 @@ function ConvertTo-Alias([string]$Text) {
     $builder.ToString() -replace '[^A-Za-z0-9]', ''
 }
 
+#region ---------- Microsoft Graph : session dans un processus séparé ----------
+function New-GraphState {
+    @{ Process = $null; Folder = $null; State = 'None'; Account = $null; NextId = 0; Pending = @{}; Started = $null; SlowHint = $false }
+}
+$App.Graph = New-GraphState
+
+# Appelée tant que la connexion est en cours : la fenêtre de connexion pourra passer devant l'appli.
+function Grant-SignInForeground {
+    if ('AclShell' -as [type]) { try { [AclShell]::LetOthersTakeForeground() } catch { } }
+}
+
+function Get-GraphTenant { if ($App.Session.TenantId) { $App.Session.TenantId } else { $App.Session.Tenant } }
+
+function Get-GraphWorkerArguments([string]$Action, [string]$Target) {
+    $owner = (New-Object System.Windows.Interop.WindowInteropHelper $Window).Handle.ToInt64()
+    $arguments = @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$ScriptPath`"",
+        '-GraphWorker', '-GraphAction', $Action, '-GraphResult', "`"$Target`"", '-GraphParent', $PID, '-OwnerWindow', $owner)
+    $tenant = Get-GraphTenant
+    if ($tenant) { $arguments += @('-GraphTenant', $tenant) }
+    if ($App.Demo) { $arguments += '-Demo' }
+    $arguments
+}
+
+# Démarre le processus Graph ; la connexion (fenêtre Microsoft) a lieu au premier lancement seulement.
+function Start-GraphSession {
+    $graph = $App.Graph
+    if ($graph.Process) { return $null }
+    $folder = Join-Path ([System.IO.Path]::GetTempPath()) ('GestionAccesBoites-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $null = New-Item -ItemType Directory -Path $folder -Force
+        $graph.Process = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList (Get-GraphWorkerArguments 'Session' $folder) -WindowStyle Hidden -PassThru
+    }
+    catch {
+        if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+        return "PowerShell n'a pas pu être lancé pour Microsoft Graph : $($_.Exception.Message)"
+    }
+    $graph.Folder = $folder
+    $graph.State = 'Connecting'
+    $graph.Started = Get-Date
+    $graph.SlowHint = $false
+    Grant-SignInForeground
+    $tenant = Get-GraphTenant
+    $tenantArg = if ($tenant) { " -TenantId `"$tenant`"" } else { '' }
+    Write-Log "Connect-MgGraph$tenantArg -Scopes `"Application.Read.All`" -ContextScope Process    # processus séparé, lecture seule" 'cmd'
+    $null
+}
+
+# Arrête le processus Graph. Les requêtes en attente reçoivent $Reason, sauf avec -Silent.
+function Stop-GraphSession([string]$Reason = 'Session Microsoft Graph arrêtée.', [string]$Kind = 'Cancelled', [switch]$Silent) {
+    $graph = $App.Graph
+    if (-not $graph) { return }
+    if ($graph.Process) {
+        try { if (-not $graph.Process.HasExited) { $graph.Process.Kill() } } catch { }
+        $graph.Process = $null
+    }
+    if ($graph.Folder) {
+        if (Test-Path -LiteralPath $graph.Folder) { Remove-Item -LiteralPath $graph.Folder -Recurse -Force -ErrorAction SilentlyContinue }
+        $graph.Folder = $null
+    }
+    $graph.State = 'None'
+    $graph.Account = $null
+    $pending = @($graph.Pending.Values)
+    $graph.Pending.Clear()
+    if ($Silent) { return }
+    foreach ($request in $pending) { Invoke-GraphCallback $request ([pscustomobject]@{ Ok = $false; Kind = $Kind; Error = $Reason }) }
+}
+
+# Dépose une requête pour le processus Graph (démarré au besoin) ; OnDone reçoit ($result, $Context).
+function Invoke-Graph {
+    param([string]$Action, [hashtable]$Arguments = @{}, [scriptblock]$OnDone, $Context, [string]$Command)
+    $graph = $App.Graph
+    $request = [pscustomobject]@{ Id = $null; Action = $Action; OnDone = $OnDone; Context = $Context; Started = Get-Date }
+    if (-not $graph.Process) {
+        $problem = Start-GraphSession
+        if ($problem) {
+            Write-Log "✕ $problem" 'err'
+            Invoke-GraphCallback $request ([pscustomobject]@{ Ok = $false; Kind = 'Error'; Error = $problem })
+            return $null
+        }
+    }
+    $graph.NextId++
+    $id = [string]$graph.NextId
+    $request.Id = $id
+    $body = @{ Action = $Action } + $Arguments
+    $temp = Join-Path $graph.Folder "tmp-$id"
+    [System.IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $body -Compress), (New-Object System.Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $temp -Destination (Join-Path $graph.Folder "req-$id.json") -Force
+    $graph.Pending[$id] = $request
+    if ($Command) { Write-Log $Command 'cmd' }
+    $id
+}
+
+# Abandonne une requête. Pendant la connexion, si plus rien n'attend, le processus est arrêté (la fenêtre de connexion se ferme).
+function Stop-GraphRequest([string]$Id) {
+    if ($Id) { $App.Graph.Pending.Remove($Id) }
+    if ($App.Graph.State -eq 'Connecting' -and $App.Graph.Pending.Count -eq 0) { Stop-GraphSession -Silent }
+}
+
+function Invoke-GraphCallback($Request, $Result) {
+    try { if ($Request.OnDone) { & $Request.OnDone $Result $Request.Context } }
+    catch { Write-Log ("✕ Erreur interne de l'interface : " + $_.Exception.Message) 'err' }
+}
+
+function Read-GraphFile([string]$Path) {
+    try { [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $null }
+}
+
+# Appelée par la minuterie : état de la connexion, puis réponses arrivées.
+function Receive-Graph {
+    $graph = $App.Graph
+    if (-not $graph.Process) { return }
+    $exited = $graph.Process.HasExited
+    if ($graph.State -eq 'Connecting') {
+        $sessionFile = Join-Path $graph.Folder 'session.json'
+        $session = if (Test-Path -LiteralPath $sessionFile) { Read-GraphFile $sessionFile }
+        if ($session -and $session.Ok) {
+            $graph.State = 'Ready'
+            $graph.Account = [string]$session.Account
+            Write-Log "✓ Connecté à Microsoft Graph en lecture seule ($($graph.Account))."
+            Update-EntraView
+            if ($App.Selected.Kind -eq 'RBAC') { Update-DetailNote }
+        }
+        elseif ($session) {
+            Write-Log "✕ Microsoft Graph : $($session.Error)" 'err'
+            Stop-GraphSession $session.Error $session.Kind
+            return
+        }
+        elseif (-not $exited -and ((Get-Date) - $graph.Started).TotalMinutes -ge 10) {
+            Stop-GraphSession "Pas de connexion à Microsoft Graph après 10 minutes." 'Error'
+            return
+        }
+        elseif (-not $exited) {
+            Grant-SignInForeground
+            if (-not $graph.SlowHint -and ((Get-Date) - $graph.Started).TotalSeconds -ge 12) {
+                $graph.SlowHint = $true
+                Update-EntraView
+                if ($App.Selected.Kind -eq 'RBAC') { Update-DetailNote }
+            }
+        }
+    }
+    foreach ($id in @($graph.Pending.Keys)) {
+        $file = Join-Path $graph.Folder "res-$id.json"
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        $result = Read-GraphFile $file
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        $request = $graph.Pending[$id]
+        $graph.Pending.Remove($id)
+        if (-not $result) { $result = [pscustomobject]@{ Ok = $false; Kind = 'Error'; Error = 'Réponse de Microsoft Graph illisible.' } }
+        if (-not $result.Ok) { Write-Log "✕ Microsoft Graph : $($result.Error)" 'err' }
+        Invoke-GraphCallback $request $result
+        if (-not $App.Graph.Process) { return }
+    }
+    if ($exited) {
+        $code = try { $graph.Process.ExitCode } catch { '?' }
+        $wasReady = $graph.State -eq 'Ready'
+        $errorFile = Join-Path $graph.Folder 'worker-error.txt'
+        $detail = if (Test-Path -LiteralPath $errorFile) { try { [System.IO.File]::ReadAllText($errorFile, [System.Text.Encoding]::UTF8).Trim() } catch { $null } }
+        if ($detail) {
+            Write-Log "✕ Le processus Microsoft Graph s'est arrêté sur une erreur : $detail" 'err'
+            $reason = "Le processus Microsoft Graph s'est arrêté sur une erreur : $(($detail -split "`r?`n")[0]) (détail dans le journal des commandes)."
+        }
+        elseif ($wasReady) { $reason = 'La session Microsoft Graph est terminée. Réessayez pour vous reconnecter.' }
+        else { $reason = "Le processus Microsoft Graph s'est arrêté sans répondre (code $code)." }
+        if ($wasReady -and -not $detail -and -not $graph.Pending.Count) { Write-Log 'Session Microsoft Graph fermée (inactivité).' }
+        Stop-GraphSession $reason 'Error'
+        Update-EntraView
+    }
+}
+#endregion
+
+#region ---------- Applications Entra (sélecteur du formulaire) ----------
+function New-EntraState {
+    @{
+        State = 'Idle'; Apps = @(); RequestId = $null; InstallProcess = $null; InstallResult = $null; InstallStarted = $null
+        LoadedAt = $null; Error = $null; Notice = $null; Total = 0; Suppress = $false; InstallError = $null
+    }
+}
+$App.Entra = New-EntraState
+$App.EntraChecks = @{}   # contrôle des permissions Entra, par ID d'objet d'application d'entreprise
+
+function Start-EntraLoad {
+    $entra = $App.Entra
+    if ($entra.RequestId -or $entra.InstallProcess) { return }
+    $entra.Notice = $null
+    $entra.Error = $null
+    $entra.State = 'Loading'
+    Update-EntraView
+    $entra.RequestId = Invoke-Graph -Action 'List' -OnDone { param($r) Complete-EntraList $r } `
+        -Command 'Invoke-MgGraphRequest -Method GET -Uri "v1.0/servicePrincipals?$select=id,appId,displayName,appOwnerOrganizationId,…"'
+    Update-EntraView
+}
+
+function Complete-EntraList($Result) {
+    $entra = $App.Entra
+    $entra.RequestId = $null
+    if ($Result.Ok) {
+        $entra.Apps = @(@($Result.Apps) | Where-Object { $_ -and $_.AppId })
+        $entra.Total = [int]$Result.Total
+        $entra.LoadedAt = Get-Date
+        $entra.State = 'Loaded'
+        $count = Get-Plural $entra.Apps.Count "application d'entreprise chargée" "applications d'entreprise chargées"
+        Write-Log "✓ $count depuis Entra ID ($($entra.Total) principaux de service lus, applications Microsoft exclues)."
+        Set-Status "$count depuis Entra ID." 'success'
+    }
+    else {
+        switch ($Result.Kind) {
+            'ModuleMissing' { $entra.State = 'ModuleMissing' }
+            'Cancelled' {
+                $entra.State = if ($entra.LoadedAt) { 'Loaded' } else { 'Idle' }
+                $entra.Notice = $Result.Error
+            }
+            default { $entra.State = 'Error' }
+        }
+        $entra.Error = $Result.Error
+    }
+    Update-EntraView
+    if ($App.FormOpen) {
+        Update-EntraChoices
+        Update-ExistingPrincipal
+        Update-PolicyPreview
+    }
+}
+
+function Stop-EntraLoad {
+    $entra = $App.Entra
+    if ($entra.InstallProcess) {
+        try { if (-not $entra.InstallProcess.HasExited) { $entra.InstallProcess.Kill() } } catch { }
+        Clear-EntraInstall
+        $entra.State = 'ModuleMissing'
+        $entra.Notice = 'Installation annulée.'
+        Write-Log 'Installation du module Microsoft Graph annulée.'
+    }
+    elseif ($entra.RequestId) {
+        $id = $entra.RequestId
+        $entra.RequestId = $null
+        $entra.State = if ($entra.LoadedAt) { 'Loaded' } else { 'Idle' }
+        $entra.Notice = 'Chargement annulé.'
+        Write-Log 'Chargement des applications Entra annulé.'
+        Stop-GraphRequest $id
+    }
+    Update-EntraView
+    if ($App.Selected.Kind -eq 'RBAC') { Update-DetailNote }
+}
+
+# Installation du module : processus à part, sans connexion.
+function Start-EntraInstall {
+    $entra = $App.Entra
+    if ($entra.InstallProcess) { return }
+    $resultPath = Join-Path ([System.IO.Path]::GetTempPath()) ('GestionAccesBoites-' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $entra.InstallProcess = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList (Get-GraphWorkerArguments 'Install' $resultPath) -WindowStyle Hidden -PassThru
+    }
+    catch {
+        $entra.State = 'Error'
+        $entra.Error = "PowerShell n'a pas pu être lancé : $($_.Exception.Message)"
+        Update-EntraView
+        return
+    }
+    $entra.InstallResult = $resultPath
+    $entra.InstallStarted = Get-Date
+    $entra.InstallError = $null
+    $entra.Notice = $null
+    $entra.State = 'Installing'
+    Write-Log 'Install-Module -Name Microsoft.Graph.Authentication -Scope CurrentUser -Force    # processus séparé' 'cmd'
+    Update-EntraView
+    if ($App.Selected.Kind -eq 'RBAC') { Update-DetailNote }
+}
+
+function Clear-EntraInstall {
+    $entra = $App.Entra
+    $entra.InstallProcess = $null
+    if ($entra.InstallResult -and (Test-Path -LiteralPath $entra.InstallResult)) { Remove-Item -LiteralPath $entra.InstallResult -Force -ErrorAction SilentlyContinue }
+    $entra.InstallResult = $null
+}
+
+function Receive-EntraInstall {
+    $entra = $App.Entra
+    $process = $entra.InstallProcess
+    if (-not $process.HasExited) {
+        if (((Get-Date) - $entra.InstallStarted).TotalMinutes -ge 10) { Stop-EntraLoad }
+        return
+    }
+    $result = if ($entra.InstallResult -and (Test-Path -LiteralPath $entra.InstallResult)) { Read-GraphFile $entra.InstallResult }
+    Clear-EntraInstall
+    if ($result -and $result.Ok) {
+        Write-Log '✓ Module Microsoft.Graph.Authentication installé.'
+        $entra.State = 'Idle'
+        # Reprend ce qui attendait le module : la liste du formulaire, le contrôle de l'application affichée.
+        if ($App.FormOpen) { Start-EntraLoad }
+        $policy = $App.Selected
+        if ($policy.Kind -eq 'RBAC') {
+            $check = $App.EntraChecks[$policy.ObjectId.ToLowerInvariant()]
+            if ($check -and $check.Result.Kind -eq 'ModuleMissing') { Start-EntraCheck $policy }
+            else { Update-DetailNote }
+        }
+    }
+    else {
+        $entra.State = 'Error'
+        $entra.Error = if ($result) { "L'installation a échoué : $($result.Error) Vous pouvez aussi lancer vous-même : Install-Module Microsoft.Graph.Authentication -Scope CurrentUser" } else { "L'installation n'a renvoyé aucun résultat." }
+        $entra.InstallError = $entra.Error
+        Write-Log "✕ $($entra.Error)" 'err'
+        if ($App.Selected.Kind -eq 'RBAC') { Update-DetailNote }
+    }
+    Update-EntraView
+}
+
+# Éléments du sélecteur : une application d'entreprise, et les configurations Exchange qui la visent déjà.
+function Update-EntraChoices {
+    $kindsByApp = @{}
+    foreach ($policy in @($App.Policies)) {
+        if (-not $policy.AppId) { continue }
+        $key = $policy.AppId.ToLowerInvariant()
+        $kindsByApp[$key] = @(@($kindsByApp[$key]) + $policy.Kind | Where-Object { $_ } | Sort-Object -Unique)
+    }
+    $items = foreach ($entraApp in $App.Entra.Apps) {
+        $kinds = @($kindsByApp[$entraApp.AppId.ToLowerInvariant()] | Where-Object { $_ })
+        $origin = switch ($entraApp.Origin) {
+            'Tenant' { 'Inscrite dans ce tenant' }
+            'External' { "Application d'un autre éditeur (multilocataire)" }
+            default { "Origine inconnue" }
+        }
+        $tip = "$origin`nID d'objet : $($entraApp.ObjectId)"
+        if ($kinds.Count) { $tip += "`nDéjà configurée dans Exchange : $($kinds -join ' et ')" }
+        [pscustomobject]@{
+            DisplayName          = $entraApp.DisplayName
+            AppId                = $entraApp.AppId
+            ObjectId             = $entraApp.ObjectId
+            Configured           = $kinds -join ' · '
+            # Couleur en texte : la liaison WPF convertit un texte en pinceau, mais pas en Visibility depuis un objet PowerShell.
+            TagBorder            = if ($kinds.Count) { '#0E6B6B' } else { '#00000000' }
+            Tip                  = $tip
+        }
+    }
+    $App.Entra.Suppress = $true
+    $UI.FEntraApp.ItemsSource = [object[]]@($items)
+    $UI.FEntraApp.SelectedItem = $null
+    $App.Entra.Suppress = $false
+    Update-EntraView
+}
+
+function Find-EntraChoice([string]$AppId) {
+    if ($App.Entra.State -ne 'Loaded' -or -not (Test-AppIdFormat $AppId)) { return $null }
+    @($UI.FEntraApp.ItemsSource) | Where-Object { $_ -and $_.AppId -eq $AppId } | Select-Object -First 1
+}
+
+function Update-EntraView {
+    $entra = $App.Entra
+    $state = $entra.State
+    $busy = $state -eq 'Loading' -or $state -eq 'Installing'
+    $hasApps = $state -eq 'Loaded' -and $entra.Apps.Count -gt 0
+    Show-El $UI.FEntraPickPanel $hasApps
+    Show-El $UI.FEntraLoadBtn (-not $hasApps)
+    Show-El $UI.FEntraPlaceholder (-not $UI.FEntraApp.SelectedItem)
+    $UI.FEntraLoadBtn.IsEnabled = -not $busy
+    $UI.FEntraLoadBtn.Content = switch ($state) {
+        'Loading' { 'Connexion à Microsoft Graph…' }
+        'Installing' { 'Installation du module…' }
+        'ModuleMissing' { 'Installer le module Microsoft Graph' }
+        'Error' { 'Réessayer' }
+        'Loaded' { 'Actualiser la liste' }
+        default { 'Charger les applications Entra ID' }
+    }
+    Show-El $UI.FEntraActionBtn ($busy -or $hasApps)
+    $UI.FEntraActionBtn.Content = if ($busy) { 'Annuler' } else { 'Actualiser' }
+    $tenant = if ($App.Session.Tenant) { "du tenant $($App.Session.Tenant)" } else { 'du tenant' }
+    $text = switch ($state) {
+        'Loading' {
+            if ($App.Graph.State -eq 'Ready') { "Lecture des applications d'entreprise dans Entra ID…" }
+            elseif ($App.Graph.SlowHint) { "Une fenêtre de connexion Microsoft peut s'ouvrir : connectez-vous avec un compte $tenant. Si elle n'apparaît pas, elle est sans doute derrière une autre fenêtre : cherchez-la dans la barre des tâches." }
+            else { "Une fenêtre de connexion Microsoft peut s'ouvrir : connectez-vous avec un compte $tenant. Vous pouvez remplir le reste du formulaire en attendant." }
+        }
+        'Installing' { "Install-Module Microsoft.Graph.Authentication -Scope CurrentUser : une à deux minutes." }
+        'ModuleMissing' { "Le module PowerShell Microsoft.Graph.Authentication n'est pas installé. Il sera installé pour votre compte Windows uniquement (Install-Module -Scope CurrentUser). Sinon, saisissez les ID ci-dessous." }
+        'Error' { "Impossible de charger les applications : $($entra.Error) Vous pouvez aussi saisir les ID ci-dessous." }
+        'Loaded' {
+            if ($hasApps) {
+                (Get-Plural $entra.Apps.Count "application d'entreprise" "applications d'entreprise") + " (hors applications Microsoft), lues à $($entra.LoadedAt.ToString('HH:mm')). Tapez les premières lettres d'un nom pour l'atteindre dans la liste."
+            }
+            else { "Aucune application d'entreprise dans ce tenant, hors applications Microsoft. Saisissez les ID ci-dessous." }
+        }
+        default { "Connexion à Microsoft Graph en lecture seule (Application.Read.All) pour choisir l'application par son nom. Sinon, saisissez les ID ci-dessous." }
+    }
+    if ($entra.Notice -and -not $busy) { $text = "$($entra.Notice) $text" }
+    $UI.FEntraStatus.Text = $text
+    $UI.FEntraStatus.Foreground = Get-Brush $(if ($state -eq 'Error') { '#B42318' } else { '#5A6573' })
+}
+
+# Choix explicite dans la liste : l'ID d'application et l'ID d'objet suivent l'application choisie, même saisis à la main.
+function Use-EntraChoice($Item) {
+    if (-not $Item) { return }
+    $App.Form.AutoObjectId = $UI.FObjectId.Text.Trim()
+    if ($UI.FAppId.Text.Trim() -ne $Item.AppId) { $UI.FAppId.Text = $Item.AppId }
+    else { Update-ExistingPrincipal; Update-PolicyPreview }
+    Set-FieldError $UI.FAppId $UI.FAppIdError $null
+}
+
+# Nom proposé tant que l'utilisateur ne l'a pas saisi : celui de l'application Entra, sinon (ACL) le nom du groupe.
+function Get-AutoDescription {
+    $match = Find-EntraChoice $UI.FAppId.Text.Trim()
+    if ($match) { return $match.DisplayName }
+    if ($UI.FMechRbac.IsChecked) { '' } else { $UI.FGroupName.Text.Trim() }
+}
+
+# L'ID d'application saisi ou choisi pilote le sélecteur, l'ID d'objet et le nom affiché.
+function Sync-EntraFromAppId {
+    if (-not $App.Form -or $null -eq $App.Form.Suppress) { return }
+    $match = Find-EntraChoice $UI.FAppId.Text.Trim()
+    if ($UI.FEntraApp.SelectedItem -ne $match) {
+        $App.Entra.Suppress = $true
+        $UI.FEntraApp.SelectedItem = $match
+        $App.Entra.Suppress = $false
+    }
+    Show-El $UI.FEntraPlaceholder (-not $match)
+    if ($App.Form.ExistingSp) { return }
+    $previous = $App.Form.Suppress
+    $App.Form.Suppress = $true
+    $objectId = $UI.FObjectId.Text.Trim()
+    if ($match) {
+        if (-not $objectId -or $objectId -eq $App.Form.AutoObjectId) {
+            $UI.FObjectId.Text = $match.ObjectId
+            $App.Form.AutoObjectId = $match.ObjectId
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError $null
+        }
+        if ($UI.FObjectId.Text.Trim() -eq $match.ObjectId) {
+            $UI.FObjectIdHelp.Text = "Repris d'Entra ID : application d'entreprise « $($match.DisplayName) »."
+        }
+    }
+    elseif ($App.Form.AutoObjectId) {
+        if ($objectId -eq $App.Form.AutoObjectId) { $UI.FObjectId.Text = '' }
+        $App.Form.AutoObjectId = $null
+    }
+    if (-not $App.Form.DescTouched) { $UI.FDescription.Text = Get-AutoDescription }
+    $App.Form.Suppress = $previous
+}
+#endregion
+
 function Open-PolicyForm {
+    param([hashtable]$Prefill)
     $App.FormOpen = $true
     $App.Selected = $null
     $UI.PolicyList.SelectedIndex = -1
     Set-RightPane 'form'
-    $App.Form = @{ Suppress = $true; AliasTouched = $false; SmtpTouched = $false; DescTouched = $false; GroupsLoaded = $false; GroupsLoading = $false }
-    foreach ($box in @($UI.FAppId, $UI.FDescription, $UI.FGroupName, $UI.FAlias, $UI.FSmtpLocal)) { $box.Text = ''; $box.Tag = $null }
-    foreach ($label in @($UI.FAppIdError, $UI.FGroupNameError, $UI.FAliasError, $UI.FError)) { Show-El $label $false }
+    $App.Form = @{
+        Suppress = $true; AliasTouched = $false; SmtpTouched = $false; DescTouched = $false; GroupsLoaded = $false; GroupsLoading = $false
+        ExistingSp = $null; Preselect = $null; Busy = $false; AutoObjectId = $null
+    }
+    foreach ($box in @($UI.FAppId, $UI.FObjectId, $UI.FDescription, $UI.FGroupName, $UI.FAlias, $UI.FSmtpLocal)) { $box.Text = ''; $box.Tag = $null }
+    foreach ($label in @($UI.FAppIdError, $UI.FObjectIdError, $UI.FGroupNameError, $UI.FAliasError, $UI.FError)) { Show-El $label $false }
+    $UI.FObjectId.IsEnabled = $true
+    $UI.FDescription.IsEnabled = $true
     $UI.FHide.IsChecked = $true
     $UI.FGroupNew.IsChecked = $true
     $UI.FRestrict.IsChecked = $true
+    $UI.FMechRbac.IsChecked = $true
+    $UI.FRole.ItemsSource = [object[]]$RbacRoleCatalog
+    $UI.FRole.SelectedIndex = 0
     $UI.FExisting.ItemsSource = $null
     $UI.FExistingStatus.Text = ''
+    $UI.FTitle.Text = "Nouvelle configuration d'accès"
+    $App.Entra.Notice = $null
+    Update-EntraChoices
     $domains = @($App.Session.Domains | ForEach-Object { $_.Name })
     $UI.FDomain.ItemsSource = [object[]]$domains
     $preferred = if ($App.Session.Tenant) { $App.Session.Tenant } else { $domains | Select-Object -First 1 }
     $UI.FDomain.SelectedItem = $preferred
     $UI.FSubmitBtn.IsEnabled = $true
-    $UI.FSubmitBtn.Content = 'Créer la politique'
     $UI.FCancelBtn.IsEnabled = $true
+    if ($Prefill) {
+        # Migration ACL → RBAC : même application, même groupe.
+        $UI.FTitle.Text = "Passer « $($Prefill.From) » en RBAC"
+        $UI.FAppId.Text = $Prefill.AppId
+        if ($Prefill.Name) { $UI.FDescription.Text = $Prefill.Name; $App.Form.DescTouched = $true }
+        $App.Form.Preselect = @($Prefill.Group, $Prefill.GroupName)
+        $UI.FGroupExisting.IsChecked = $true
+    }
     $App.Form.Suppress = $false
+    Update-MechanismView
     Update-GroupModeView
+    if ($Prefill) { [void]$UI.FObjectId.Focus() } else { [void]$UI.FAppId.Focus() }
+}
+
+function Update-MechanismView {
+    $rbac = [bool]$UI.FMechRbac.IsChecked
+    Show-El $UI.FObjectIdPanel $rbac
+    Show-El $UI.FRolePanel $rbac
+    Show-El $UI.FRbacWarn $rbac
+    Show-El $UI.FAccessPanel (-not $rbac)
+    if ($rbac) {
+        $UI.FDescLabel.Text = 'Nom affiché (facultatif)'
+        $UI.FDescHelp.Text = "Nom de l'application dans Exchange (New-ServicePrincipal -DisplayName) et dans la liste, par exemple le nom de l'outil."
+        $UI.FExistingNote.Text = 'Seuls les membres directs du groupe sont concernés : les membres de groupes imbriqués ne le sont pas.'
+    }
+    else {
+        $UI.FDescLabel.Text = 'Description'
+        $UI.FDescHelp.Text = 'Nom affiché dans la liste des applications. Reprend le nom du groupe tant que vous ne le modifiez pas.'
+        $UI.FExistingNote.Text = 'Seuls ces groupes sont acceptés par Exchange : un groupe Microsoft 365 (GroupMailbox) est refusé car IsValidSecurityPrincipal = False.'
+    }
+    if (-not $App.Form.DescTouched -and -not $App.Form.ExistingSp) {
+        $previous = $App.Form.Suppress
+        $App.Form.Suppress = $true
+        $UI.FDescription.Text = Get-AutoDescription
+        $App.Form.Suppress = $previous
+    }
+    if (-not $App.Form.Busy) { $UI.FSubmitBtn.Content = if ($rbac) { 'Attribuer le rôle' } else { 'Créer la politique' } }
+    Show-El $UI.FError $false
+    Update-ExistingPrincipal
     Update-PolicyPreview
-    [void]$UI.FAppId.Focus()
+}
+
+# RBAC : si l'application est déjà enregistrée dans Exchange, son ID d'objet est connu et réutilisé.
+function Update-ExistingPrincipal {
+    $appId = $UI.FAppId.Text.Trim()
+    $existing = $null
+    if ($UI.FMechRbac.IsChecked -and (Test-AppIdFormat $appId)) {
+        $existing = @($App.Policies | Where-Object { $_.Kind -eq 'RBAC' -and $_.AppId -eq $appId }) | Select-Object -First 1
+    }
+    $previous = $App.Form.Suppress
+    $App.Form.Suppress = $true
+    if ($existing) {
+        $UI.FObjectId.Text = $existing.ObjectId
+        $UI.FObjectId.IsEnabled = $false
+        Set-FieldError $UI.FObjectId $UI.FObjectIdError $null
+        $UI.FObjectIdHelp.Text = "Application déjà enregistrée dans Exchange (« $($existing.Title) ») : elle sera réutilisée."
+        $UI.FDescription.Text = $existing.DisplayName
+        $UI.FDescription.IsEnabled = $false
+    }
+    elseif ($App.Form.ExistingSp) {
+        $UI.FObjectId.Text = ''
+        $UI.FObjectId.IsEnabled = $true
+        $UI.FDescription.Text = ''
+        $UI.FDescription.IsEnabled = $true
+    }
+    if (-not $existing) {
+        $UI.FObjectIdHelp.Text = "Entra ID › Applications d'entreprise › votre application › Vue d'ensemble › ID d'objet. Ce n'est pas l'« ID d'objet » de la page Inscriptions d'applications."
+    }
+    $App.Form.ExistingSp = $existing
+    $App.Form.Suppress = $previous
+    Sync-EntraFromAppId
 }
 
 function Close-PolicyForm {
@@ -2444,6 +4380,15 @@ function Update-GroupChoices {
         $UI.FExisting.ItemsSource = [object[]]$items
         $UI.FExistingStatus.Text = if ($items.Count) { (Get-Plural $items.Count 'groupe disponible' 'groupes disponibles') + '.' }
         else { 'Aucun groupe de sécurité à extension messagerie dans ce tenant : choisissez « Créer un groupe ».' }
+        if ($App.Form.Preselect) {
+            $wanted = @($App.Form.Preselect | Where-Object { $_ })
+            $match = $items | Where-Object { $wanted -contains $_.PrimarySmtpAddress -or $wanted -contains $_.Name } | Select-Object -First 1
+            $App.Form.Preselect = $null
+            if ($match) {
+                $UI.FExisting.SelectedItem = $match
+                $UI.FExistingStatus.Text = "Groupe de la politique ACL repris : ses boîtes membres restent les mêmes."
+            }
+        }
     }
 }
 
@@ -2452,9 +4397,16 @@ function Get-PolicyFormValues {
     $groupName = $UI.FGroupName.Text.Trim()
     $existing = $UI.FExisting.SelectedItem
     $smtp = if ($UI.FSmtpLocal.Text.Trim() -and $UI.FDomain.SelectedItem) { "$($UI.FSmtpLocal.Text.Trim())@$($UI.FDomain.SelectedItem)" } else { '' }
+    $isRbac = [bool]$UI.FMechRbac.IsChecked
     $description = $UI.FDescription.Text.Trim()
-    if (-not $description) { $description = if ($isNew) { $groupName } elseif ($existing) { $existing.Name } else { '' } }
+    if (-not $description -and -not $isRbac) { $description = if ($isNew) { $groupName } elseif ($existing) { $existing.Name } else { '' } }
+    $role = $UI.FRole.SelectedItem
     [pscustomobject]@{
+        IsRbac      = $isRbac
+        ExistingSp  = $App.Form.ExistingSp
+        ObjectId    = $UI.FObjectId.Text.Trim()
+        Role        = if ($role) { $role.Role } else { $null }
+        RoleShort   = if ($role) { $role.Short } else { $null }
         IsNew       = $isNew
         AppId       = $UI.FAppId.Text.Trim()
         Description = $description
@@ -2482,10 +4434,26 @@ function Update-PolicyPreview {
     }
     else {
         $scope = if ($v.Existing) { $v.Existing.PrimarySmtpAddress } else { '<groupe existant>' }
-        $lines += "Get-Recipient -Identity `"$scope`"    # vérifie IsValidSecurityPrincipal"
+        if (-not $v.IsRbac) { $lines += "Get-Recipient -Identity `"$scope`"    # vérifie IsValidSecurityPrincipal" }
     }
-    $description = if ($v.Description) { $v.Description } else { '<description>' }
-    $lines += "New-ApplicationAccessPolicy -AppId `"$appId`" -PolicyScopeGroupId `"$scope`" -AccessRight `"$($v.AccessRight)`" -Description `"$description`""
+    if ($v.IsRbac) {
+        $groupName = if ($v.ScopeName) { $v.ScopeName } else { '<groupe>' }
+        $scopeName = 'Scope_' + ($groupName -replace '[^A-Za-z0-9_-]', '_')
+        $objectId = if ($v.ObjectId) { $v.ObjectId } else { '<ID d''objet>' }
+        $role = if ($v.Role) { $v.Role } else { '<rôle>' }
+        $lines += "Get-DistributionGroup -Identity `"$scope`"    # lit le DistinguishedName du groupe"
+        $lines += "New-ManagementScope -Name `"$scopeName`" -RecipientRestrictionFilter `"MemberOfGroup -eq '<DN du groupe>'`"    # sauf si une portée existe déjà pour ce groupe"
+        if ($v.ExistingSp) { $lines += "# Principal de service déjà enregistré : New-ServicePrincipal n'est pas relancé" }
+        else {
+            $display = if ($v.Description) { " -DisplayName `"$($v.Description)`"" } else { '' }
+            $lines += "New-ServicePrincipal -AppId `"$appId`" -ObjectId `"$objectId`"$display"
+        }
+        $lines += "New-ManagementRoleAssignment -App `"$objectId`" -Role `"$role`" -CustomResourceScope `"$scopeName`""
+    }
+    else {
+        $description = if ($v.Description) { $v.Description } else { '<description>' }
+        $lines += "New-ApplicationAccessPolicy -AppId `"$appId`" -PolicyScopeGroupId `"$scope`" -AccessRight `"$($v.AccessRight)`" -Description `"$description`""
+    }
     $UI.FPreview.Text = $lines -join "`n"
 }
 
@@ -2501,6 +4469,32 @@ function Test-PolicyForm($Values) {
     }
     elseif (-not (Test-AppIdFormat $Values.AppId)) {
         Set-FieldError $UI.FAppId $UI.FAppIdError "Cet ID n'a pas le format attendu (8-4-4-4-12 caractères hexadécimaux). Copiez-le depuis la page Vue d'ensemble de l'application."
+        $valid = $false
+    }
+    if ($Values.IsRbac -and -not $Values.ExistingSp) {
+        if (-not $Values.ObjectId) {
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError "Collez l'ID d'objet de l'application d'entreprise (Entra › Applications d'entreprise › Vue d'ensemble)."
+            $valid = $false
+        }
+        elseif (-not (Test-AppIdFormat $Values.ObjectId)) {
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError "Cet ID n'a pas le format attendu (8-4-4-4-12 caractères hexadécimaux)."
+            $valid = $false
+        }
+        elseif ($Values.ObjectId -eq $Values.AppId) {
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError "C'est l'ID d'application. L'ID d'objet est une autre valeur, affichée sur la page Applications d'entreprise."
+            $valid = $false
+        }
+        else {
+            $entraApp = Find-EntraChoice $Values.AppId
+            if ($entraApp -and $entraApp.ObjectId -ne $Values.ObjectId) {
+                Set-FieldError $UI.FObjectId $UI.FObjectIdError "Dans Entra ID, l'application d'entreprise « $($entraApp.DisplayName) » a l'ID d'objet $($entraApp.ObjectId). L'ID saisi vient sans doute de la page Inscriptions d'applications : choisissez à nouveau l'application dans la liste ci-dessus pour corriger."
+                $valid = $false
+            }
+        }
+    }
+    if ($Values.IsRbac -and -not $Values.Role) {
+        $UI.FErrorText.Text = 'Choisissez le rôle Exchange à attribuer.'
+        Show-El $UI.FError $true
         $valid = $false
     }
     if ($Values.IsNew) {
@@ -2525,8 +4519,16 @@ function Test-PolicyForm($Values) {
         Show-El $UI.FError $true
         $valid = $false
     }
-    if ($valid -and $Values.ScopeName) {
-        $duplicate = @($App.Policies | Where-Object { $_.AppId -eq $Values.AppId -and $_.ScopeName -eq $Values.ScopeName }).Count
+    if ($valid -and $Values.ScopeName -and $Values.IsRbac -and $Values.ExistingSp) {
+        $duplicate = @($Values.ExistingSp.Roles | Where-Object { $_.Role -eq $Values.Role -and $_.GroupName -eq $Values.ScopeName }).Count
+        if ($duplicate) {
+            $UI.FErrorText.Text = "Cette application a déjà le rôle $($Values.RoleShort) sur le groupe « $($Values.ScopeName) ». Sélectionnez-la dans la liste pour gérer ses boîtes."
+            Show-El $UI.FError $true
+            $valid = $false
+        }
+    }
+    elseif ($valid -and $Values.ScopeName -and -not $Values.IsRbac) {
+        $duplicate = @($App.Policies | Where-Object { $_.Kind -eq 'ACL' -and $_.AppId -eq $Values.AppId -and $_.ScopeName -eq $Values.ScopeName }).Count
         if ($duplicate) {
             $UI.FErrorText.Text = "Cette application a déjà une politique sur le groupe « $($Values.ScopeName) ». Sélectionnez-la dans la liste pour gérer ses boîtes."
             Show-El $UI.FError $true
@@ -2540,6 +4542,7 @@ function Submit-PolicyForm {
     Show-El $UI.FError $false
     $v = Get-PolicyFormValues
     if (-not (Test-PolicyForm $v)) { return }
+    if ($v.IsRbac) { Submit-RbacForm $v; return }
     $arguments = @{
         AppId       = $v.AppId
         Description = $v.Description
@@ -2575,6 +4578,47 @@ function Submit-PolicyForm {
         $App.OpenAddAfterLoad = $true
         Set-Status "Politique créée sur le groupe $scopeName. Ajoutez maintenant les boîtes concernées." 'success'
         Update-PolicyList -SelectMatch @{ AppId = $ctx.AppId; ScopeName = $scopeName }
+    }
+}
+
+function Submit-RbacForm($Values) {
+    $arguments = @{
+        AppId       = $Values.AppId
+        ObjectId    = $Values.ObjectId
+        DisplayName = $Values.Description
+        Role        = $Values.Role
+        GroupMode   = if ($Values.IsNew) { 'New' } else { 'Existing' }
+    }
+    if ($Values.IsNew) {
+        $arguments.GroupName = $Values.GroupName
+        $arguments.Alias = $Values.Alias
+        $arguments.PrimarySmtpAddress = $Values.Smtp
+        $arguments.HideFromAddressLists = $Values.Hide
+    }
+    else {
+        $arguments.ExistingGroup = $Values.Existing.PrimarySmtpAddress
+    }
+    $App.Form.Busy = $true
+    $UI.FSubmitBtn.IsEnabled = $false
+    $UI.FSubmitBtn.Content = 'Configuration…'
+    $UI.FCancelBtn.IsEnabled = $false
+    Invoke-Backend -Name 'New-RbacConfig' -Arguments $arguments -Context @{ AppId = $Values.AppId; IsNew = $Values.IsNew; Short = $Values.RoleShort } `
+        -Busy 'Configuration RBAC for Applications…' -OnDone {
+        param($r, $ctx)
+        $App.Form.Busy = $false
+        $UI.FSubmitBtn.IsEnabled = $true
+        $UI.FSubmitBtn.Content = 'Attribuer le rôle'
+        $UI.FCancelBtn.IsEnabled = $true
+        if (-not $r.Ok) {
+            $UI.FErrorText.Text = $r.Error
+            Show-El $UI.FError $true
+            Set-Status "La configuration RBAC n'a pas abouti." 'error'
+            return
+        }
+        $App.FormOpen = $false
+        $App.OpenAddAfterLoad = $ctx.IsNew
+        Set-Status "Rôle $($ctx.Short) attribué sur le groupe $($r.Data.GroupName). Étape suivante : retirer la permission Mail.* « Application » de l'application dans Entra ID." 'success'
+        Update-PolicyList -SelectMatch @{ Kind = 'RBAC'; AppId = $ctx.AppId }
     }
 }
 #endregion
@@ -2647,6 +4691,35 @@ $UI.CopyAppIdBtn.Add_Click({
         }
     })
 $UI.DeletePolicyBtn.Add_Click({ Start-DeletePolicy })
+$UI.MigrateBtn.Add_Click({ Start-MigrateToRbac })
+$UI.EntraCheckBtn.Add_Click({
+        switch ([string]$UI.EntraCheckBtn.Tag) {
+            'check' { Start-EntraCheck $App.Selected }
+            'cancel' { Stop-EntraCheck $App.Selected }
+            'install' { Start-EntraInstall }
+        }
+    })
+# Le détail prend la hauteur visible (arrondie vers le bas : sinon l'arrondi de mise en page fait apparaître une barre de défilement vide).
+$UI.DetailView.Add_SizeChanged({ $UI.DetailBody.Height = [Math]::Max(0, [Math]::Floor($UI.DetailView.ActualHeight) - 1) })
+
+# Boutons « Retirer… » générés par le modèle de la liste des rôles : un seul gestionnaire au niveau de la liste.
+$UI.RbacRoles.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler] {
+        param($s, $e)
+        $role = $e.OriginalSource.Tag
+        if ($role) { Start-RemoveRbacRole $role }
+    })
+$UI.RbacRoleCombo.Add_SelectionChanged({ Update-RbacAddButton })
+$UI.RbacAddRoleBtn.Add_Click({ Start-AddRbacRole })
+$UI.RbacScopePicker.Add_SelectionChanged({
+        $target = $UI.RbacScopePicker.SelectedItem
+        if ($App.PickerSuppress -or -not $target -or -not $App.Selected) { return }
+        $App.RbacTarget = $target
+        $UI.DetailGroup.Text = "$($target.GroupName)   ·   chargement…"
+        Show-El $UI.AddPanel $false
+        $UI.MemberFilter.Text = ''
+        Update-RbacAddRow
+        Update-MemberList
+    })
 
 $UI.MemberFilter.Add_TextChanged({ if ($App.Scope) { Show-Members } })
 $UI.MembersGrid.Add_SelectionChanged({ Update-MemberButtons })
@@ -2669,7 +4742,29 @@ foreach ($segment in @($UI.KindShared, $UI.KindUser, $UI.KindAll)) { $segment.Ad
 $UI.AddResults.Add_SelectionChanged({ Update-AddSelection })
 $UI.AddConfirmBtn.Add_Click({ Start-AddMembers })
 
-$UI.FAppId.Add_TextChanged({ if ($UI.FAppId.Tag) { Set-FieldError $UI.FAppId $UI.FAppIdError $null }; Update-PolicyPreview })
+$UI.FAppId.Add_TextChanged({ if ($UI.FAppId.Tag) { Set-FieldError $UI.FAppId $UI.FAppIdError $null }; Update-ExistingPrincipal; Update-PolicyPreview })
+$UI.FObjectId.Add_TextChanged({ if ($UI.FObjectId.Tag) { Set-FieldError $UI.FObjectId $UI.FObjectIdError $null }; Update-PolicyPreview })
+$UI.FObjectId.Add_LostKeyboardFocus({
+        $value = $UI.FObjectId.Text.Trim()
+        if ($value -and -not (Test-AppIdFormat $value)) {
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError "Cet ID n'a pas le format attendu (8-4-4-4-12 caractères hexadécimaux)."
+        }
+        elseif ($value -and $value -eq $UI.FAppId.Text.Trim()) {
+            Set-FieldError $UI.FObjectId $UI.FObjectIdError "C'est l'ID d'application. L'ID d'objet est une autre valeur, affichée sur la page Applications d'entreprise."
+        }
+    })
+$UI.FEntraLoadBtn.Add_Click({ if ($App.Entra.State -eq 'ModuleMissing') { Start-EntraInstall } else { Start-EntraLoad } })
+$UI.FEntraActionBtn.Add_Click({ if ($App.Entra.RequestId -or $App.Entra.InstallProcess) { Stop-EntraLoad } else { Start-EntraLoad } })
+$UI.FEntraApp.Add_SelectionChanged({
+        Show-El $UI.FEntraPlaceholder (-not $UI.FEntraApp.SelectedItem)
+        if ($App.Entra.Suppress -or $App.Form.Suppress) { return }
+        Use-EntraChoice $UI.FEntraApp.SelectedItem
+    })
+# Choisir à nouveau la même application (liste rouverte) rétablit son ID d'objet.
+$UI.FEntraApp.Add_DropDownClosed({ if (-not $App.Form.Suppress) { Use-EntraChoice $UI.FEntraApp.SelectedItem } })
+$UI.FMechRbac.Add_Checked({ Update-MechanismView })
+$UI.FMechAcl.Add_Checked({ Update-MechanismView })
+$UI.FRole.Add_SelectionChanged({ Show-El $UI.FError $false; Update-PolicyPreview })
 $UI.FAppId.Add_LostKeyboardFocus({
         $value = $UI.FAppId.Text.Trim()
         if ($value -and -not (Test-AppIdFormat $value)) {
@@ -2685,7 +4780,7 @@ $UI.FGroupName.Add_TextChanged({
         $alias = ConvertTo-Alias $UI.FGroupName.Text
         if (-not $App.Form.AliasTouched) { $UI.FAlias.Text = $alias }
         if (-not $App.Form.SmtpTouched) { $UI.FSmtpLocal.Text = $alias }
-        if (-not $App.Form.DescTouched) { $UI.FDescription.Text = $UI.FGroupName.Text.Trim() }
+        if (-not $App.Form.DescTouched -and -not $App.Form.ExistingSp) { $UI.FDescription.Text = Get-AutoDescription }
         $App.Form.Suppress = $false
         Update-PolicyPreview
     })
@@ -2732,6 +4827,7 @@ $Window.Add_PreviewKeyDown({
 $Window.Add_Loaded({ Initialize-Environment })
 $Window.Add_Closing({
         $App.Timer.Stop()
+        Stop-GraphSession -Silent
         if ($App.Current) {
             try { [void]$App.Current.PS.BeginStop($null, $null) } catch { }
         }
